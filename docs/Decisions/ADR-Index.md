@@ -11,6 +11,7 @@ One-way doors documented here. Numbered sequentially. If you're considering a no
 | [[ADR-001-Session-File-vs-Keychain]] | Store the OAuth session in a 0600 file instead of the macOS Keychain | Accepted (1.0) |
 | [[ADR-002-Safe-Open-Allowlist]] | Allowlist http/https for every `open` call site | Accepted (1.0) |
 | [[ADR-003-Publish-False-Workspace-Wide]] | Don't publish smooblue crates to crates.io | Accepted (1.0) |
+| [[ADR-004-Threads-Column-Is-A-Web-View]] | Show Threads as threads.com in a native web view | Accepted |
 
 ---
 

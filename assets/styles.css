@@ -279,6 +279,21 @@ a {
     display: block;
 }
 
+.deck-column__tab {
+    padding: 2px 8px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--muted-foreground);
+    font-size: calc(12px * var(--font-scale, 1));
+    cursor: pointer;
+}
+
+.deck-column__tab:hover {
+    background: var(--muted);
+    color: var(--foreground);
+}
+
 .deck-column__empty,
 .deck-column__loading {
     padding: 24px 16px;

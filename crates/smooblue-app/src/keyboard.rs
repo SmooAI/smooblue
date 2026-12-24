@@ -13,7 +13,7 @@
 //! | `r` | reply to the focused post |
 //! | `o` / `Enter` | open thread for the focused post |
 //! | `gp` | open author's profile |
-//! | `gh` / `gn` / `gd` / `gs` / `gb` | go: home / notifications / discover / suggestions / saved |
+//! | `gh` / `gn` / `gd` / `gs` / `gb` / `gt` | go: home / notifications / discover / suggestions / saved / Threads |
 //! | `<space>n` | new post (compose) |
 //! | `<space>/` or `Cmd-K` | search |
 //! | `<space>s` | settings |
@@ -236,6 +236,11 @@ pub fn dispatch(ctx: &mut KeyContext, key: &Key, modifiers: Modifiers) -> bool {
             // gb = Saved posts (Bluesky bookmarks)
             ("g", Key::Character(c)) if c == "b" => {
                 add_column_unique(&mut ctx.cols, ColumnSpec::bookmarks());
+                return true;
+            }
+            // gt = Threads
+            ("g", Key::Character(c)) if c == "t" => {
+                add_column_unique(&mut ctx.cols, ColumnSpec::threads());
                 return true;
             }
             // gs = Suggestions

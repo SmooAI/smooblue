@@ -131,6 +131,10 @@ pub enum ColumnKind {
     /// SQLite store; this column reads the aggregated view DTO, the
     /// background ingest task populates the DB. Pearl account-analytics.
     Analytics,
+    /// threads.com itself in a native web view: Meta's API has no For
+    /// You or Following feed. Rendered by
+    /// [`crate::components::threads_web`], not the polling column.
+    Threads,
 }
 
 impl ColumnSpec {
@@ -199,6 +203,15 @@ impl ColumnSpec {
             id: "inbox".into(),
             kind: ColumnKind::Inbox,
             title: "Inbox".into(),
+            settings: ColumnSettings::default(),
+        }
+    }
+
+    pub fn threads() -> Self {
+        Self {
+            id: "threads".into(),
+            kind: ColumnKind::Threads,
+            title: "Threads".into(),
             settings: ColumnSettings::default(),
         }
     }

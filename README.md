@@ -76,6 +76,7 @@ Built fast, single-binary, ~11 MB native app — feels closer to a Finder window
 **Deck**
 - Multi-column horizontal scrolling deck (Home / Notifications / Discover / custom feeds / lists / search / profile / suggested follows)
 - Drag-to-reorder columns
+- Threads column: threads.com, signed in, beside Bluesky (macOS)
 - "Your feeds" — feed generators you've authored show up first in the column picker
 - Paste any feed AT-URI to add a custom column
 - Trending topic chips + popular-feeds browser
