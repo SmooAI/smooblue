@@ -17,16 +17,27 @@ use crate::components::{
     settings_sheet::SettingsSheet,
     sidebar::Sidebar,
     thread::ThreadSheet,
+    threads_web::ThreadsColumn,
 };
 use crate::icons;
 use crate::keyboard::{self, KeyContext};
 use crate::state::{
-    ColumnSpec, ComposeContext, EngagementFocus, FocusedItem, KeyboardHelp, LightboxFocus,
-    PendingChord, ProfileFocus, ThemeMode, ThreadFocus, Tick, UpdateBanner,
+    ColumnKind, ColumnSpec, ComposeContext, EngagementFocus, FocusedItem, KeyboardHelp,
+    LightboxFocus, PendingChord, ProfileFocus, ThemeMode, ThreadFocus, Tick, UpdateBanner,
 };
 use dioxus::prelude::*;
 use smooblue_oauth::Session;
 use std::time::Duration;
+
+/// Picks the renderer. A list key only works on the item itself, so the
+/// choice lives inside one keyed component.
+#[component]
+fn DeckColumn(spec: ColumnSpec) -> Element {
+    match spec.kind {
+        ColumnKind::Threads => rsx! { ThreadsColumn { spec } },
+        _ => rsx! { Column { spec } },
+    }
+}
 
 #[component]
 pub fn DeckShell() -> Element {
@@ -237,6 +248,7 @@ pub fn DeckShell() -> Element {
                         KbdRow { keys: "g d", action: "Discover" }
                         KbdRow { keys: "g s", action: "Suggested follows" }
                         KbdRow { keys: "g b", action: "Saved posts" }
+                        KbdRow { keys: "g t", action: "Threads" }
                         KbdRow { keys: "g p", action: "Your profile" }
 
                         // Section: Compose
@@ -388,7 +400,7 @@ pub fn DeckShell() -> Element {
             // into the old one's.
             div { class: "deck-columns",
                 for spec in columns {
-                    Column { key: "{account}|{spec.id}", spec: spec.clone() }
+                    DeckColumn { key: "{account}|{spec.id}", spec: spec.clone() }
                 }
             }
             DraftResumeChip {}

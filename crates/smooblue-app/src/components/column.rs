@@ -155,6 +155,8 @@ fn poll_interval(kind: &ColumnKind) -> Duration {
         // the backfill completes the data is stable and the re-read is a
         // no-op.
         ColumnKind::Analytics => Duration::from_secs(20),
+        // threads.com refreshes itself; this column never polls.
+        ColumnKind::Threads => Duration::from_secs(3600),
     }
 }
 
@@ -729,8 +731,8 @@ pub fn Column(spec: ColumnSpec) -> Element {
                 id: spec.id.clone(),
                 title: spec.title.clone(),
                 kind: spec.kind.clone(),
-                filter_open,
-                settings_open,
+                filter_open: Some(filter_open),
+                settings_open: Some(settings_open),
                 mark_all_read: mark_all_inbox_read,
             }
             // Per-column settings panel — slides in below the header when
@@ -1918,6 +1920,7 @@ async fn fetch_page(
     // returns an empty page so the column shows "End of feed".
     if crate::demo::is_active() {
         let data = match kind {
+            ColumnKind::Threads => ColumnData::default(),
             ColumnKind::Notifications => {
                 let (items, subjects) = crate::demo::notifications_with_subjects();
                 let groups = group_notifications(items);
@@ -1965,6 +1968,7 @@ async fn fetch_page(
     };
     let cur = cursor.as_deref();
     match kind {
+        ColumnKind::Threads => Err("Threads columns don't fetch".into()),
         ColumnKind::Home => client
             .get_timeline(cur, PAGE_SIZE)
             .await
@@ -2531,15 +2535,18 @@ fn subject_for<'a>(
 }
 
 #[component]
-fn ColumnHeader(
+pub fn ColumnHeader(
     id: String,
     title: String,
     kind: ColumnKind,
-    filter_open: Signal<bool>,
-    settings_open: Signal<bool>,
+    /// `None` hides the button (columns that have no filter/settings).
+    filter_open: Option<Signal<bool>>,
+    settings_open: Option<Signal<bool>>,
     /// Inbox-only: invoked by the "Mark all as read" header button.
     /// `None` for other kinds — the button just doesn't render.
     mark_all_read: Option<Callback<()>>,
+    /// Extra controls, shown after the title.
+    children: Element,
 ) -> Element {
     let mut cols = use_context::<Signal<Vec<crate::state::ColumnSpec>>>();
     let mut drag_ctx = use_context::<Signal<ColumnDrag>>();
@@ -2549,17 +2556,6 @@ fn ColumnHeader(
     let close = move |_| {
         crate::state::remove_column(&mut cols, &id_for_close);
     };
-    let mut filter_open_w = filter_open;
-    let toggle_filter = move |_| {
-        let now = !*filter_open_w.read();
-        filter_open_w.set(now);
-    };
-    let mut settings_open_w = settings_open;
-    let toggle_settings = move |_| {
-        let now = !*settings_open_w.read();
-        settings_open_w.set(now);
-    };
-
     // Drag-and-drop handlers — header is the drag handle (grip icon),
     // the whole header acts as the drop target. We use a shared
     // ColumnDrag context so visual feedback (dimmed dragged column +
@@ -2622,10 +2618,12 @@ fn ColumnHeader(
                     ColumnKind::Messages => rsx! { icons::MessageCircle { size: icons::Size::Sm } },
                     ColumnKind::Inbox => rsx! { icons::Inbox { size: icons::Size::Sm } },
                     ColumnKind::Analytics => rsx! { icons::ChartColumn { size: icons::Size::Sm } },
+                    ColumnKind::Threads => rsx! { icons::AtSign { size: icons::Size::Sm } },
                     ColumnKind::Home => rsx! { icons::Home { size: icons::Size::Sm } },
                 }
             }
             span { class: "deck-column__title", "{title}" }
+            {children}
             if is_analytics {
                 button { class: "deck-column__action",
                     title: "Expand to full page",
@@ -2640,15 +2638,19 @@ fn ColumnHeader(
                     icons::CheckCheck { size: icons::Size::Sm }
                 }
             }
-            button { class: "deck-column__action",
-                title: if *filter_open.read() { "Hide filter" } else { "Filter this column" },
-                onclick: toggle_filter,
-                icons::ListFilter { size: icons::Size::Sm }
+            if let Some(mut open) = filter_open {
+                button { class: "deck-column__action",
+                    title: if *open.read() { "Hide filter" } else { "Filter this column" },
+                    onclick: move |_| open.toggle(),
+                    icons::ListFilter { size: icons::Size::Sm }
+                }
             }
-            button { class: "deck-column__action",
-                title: if *settings_open.read() { "Hide column settings" } else { "Column settings" },
-                onclick: toggle_settings,
-                icons::Settings2 { size: icons::Size::Sm }
+            if let Some(mut open) = settings_open {
+                button { class: "deck-column__action",
+                    title: if *open.read() { "Hide column settings" } else { "Column settings" },
+                    onclick: move |_| open.toggle(),
+                    icons::Settings2 { size: icons::Size::Sm }
+                }
             }
             button { class: "deck-column__action", title: "Close column", onclick: close,
                 icons::X { size: icons::Size::Sm }

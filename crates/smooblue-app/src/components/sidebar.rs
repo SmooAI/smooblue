@@ -66,6 +66,8 @@ pub fn Sidebar(
     let add_inbox = move |_| add_or_focus_column(&mut cols, &mut focus_col, ColumnSpec::inbox());
     let add_saved =
         move |_| add_or_focus_column(&mut cols, &mut focus_col, ColumnSpec::bookmarks());
+    let add_threads =
+        move |_| add_or_focus_column(&mut cols, &mut focus_col, ColumnSpec::threads());
     let add_analytics =
         move |_| add_or_focus_column(&mut cols, &mut focus_col, ColumnSpec::analytics());
     let open_search = move |_| search_open.set(true);
@@ -132,6 +134,7 @@ pub fn Sidebar(
             RailBtn { label: "Messages", active: false, kind: RailKind::Messages, badge: 0, onclick: add_messages }
             RailBtn { label: "Inbox", active: false, kind: RailKind::InboxTriage, badge: 0, onclick: add_inbox }
             RailBtn { label: "Saved posts (g b)", active: false, kind: RailKind::Bookmark, badge: 0, onclick: add_saved }
+            RailBtn { label: "Threads (g t)", active: false, kind: RailKind::Threads, badge: 0, onclick: add_threads }
             RailBtn { label: "Analytics", active: false, kind: RailKind::Analytics, badge: 0, onclick: add_analytics }
             div { class: "rail__divider" }
             // "+ Add column" opens the Saved Feeds sheet (which lists
@@ -177,6 +180,7 @@ pub enum RailKind {
     InboxTriage,
     Analytics,
     Bookmark,
+    Threads,
     Add,
     Profile,
     Settings,
@@ -217,6 +221,7 @@ fn RailBtn(
                 RailKind::InboxTriage => rsx! { icons::Inbox { size: icons::Size::Md } },
                 RailKind::Analytics => rsx! { icons::ChartColumn { size: icons::Size::Md } },
                 RailKind::Bookmark => rsx! { icons::Bookmark { size: icons::Size::Md } },
+                RailKind::Threads => rsx! { icons::AtSign { size: icons::Size::Md } },
                 RailKind::Add => rsx! { icons::Plus { size: icons::Size::Md } },
                 RailKind::Profile => rsx! { icons::User { size: icons::Size::Md } },
                 RailKind::Settings => rsx! { icons::Settings { size: icons::Size::Md } },

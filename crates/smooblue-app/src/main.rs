@@ -49,7 +49,7 @@ fn activate_macos_app() {
     unsafe {
         let cls = class!(NSApplication);
         let app: *mut AnyObject = msg_send![cls, sharedApplication];
-        let _: () = msg_send![app, setActivationPolicy: 0i64];
+        let _: bool = msg_send![app, setActivationPolicy: 0i64];
         let _: () = msg_send![app, activateIgnoringOtherApps: true];
     }
 }
