@@ -313,15 +313,17 @@ pub fn ExternalLink(size: Size) -> Element {
 pub fn TimeAgo(text_at_render: String, source_ts: Option<String>) -> Element {
     use crate::state::Tick;
     use dioxus::prelude::*;
-    let _tick = use_context::<Signal<Tick>>().read().0;
-    // Re-compute relative time from the canonical timestamp on each
-    // tick. Falls back to the value the parent passed at render time
-    // if the timestamp is missing (e.g., notifications without
-    // indexedAt) — that's stable but stale, which is fine.
-    let rendered = match source_ts.as_deref() {
-        Some(s) => relative_time_from(s).unwrap_or(text_at_render),
-        None => text_at_render,
-    };
+    let tick = use_context::<Signal<Tick>>();
+    // Memoized on the *text*: every row wakes on the 1 Hz tick, but only
+    // the ones whose label actually changed re-render. Falls back to the
+    // parent's text when there's no timestamp (stable but stale is fine).
+    let rendered = use_memo(use_reactive!(|(text_at_render, source_ts)| {
+        let _ = tick.read();
+        source_ts
+            .as_deref()
+            .and_then(relative_time_from)
+            .unwrap_or(text_at_render)
+    }));
     rsx! { span { "{rendered}" } }
 }
 

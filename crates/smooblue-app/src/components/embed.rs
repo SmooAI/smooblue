@@ -189,7 +189,8 @@ fn LinkCard(ext: EmbedExternal) -> Element {
         })
         .unwrap_or_else(|| ext.uri.clone());
     let uri = ext.uri.clone();
-    let open = move |_| {
+    let open = move |e: MouseEvent| {
+        e.stop_propagation();
         // CRITICAL: `ext.uri` is attacker-controlled — any bsky user
         // can publish a post with an arbitrary external embed. Without
         // scheme validation, macOS `open` would happily launch
@@ -314,7 +315,7 @@ fn QuoteCard(record: EmbedRecordView) -> Element {
                                 loading: "eager",
                                 decoding: "async",
                                 class: "embed__quote-avatar embed__quote-avatar--clickable",
-                                src: "{av}",
+                                src: "{smooblue_atproto::avatar_thumb(&av)}",
                                 alt: "{author.handle}",
                                 onclick: open_quoted_profile_avatar,
                             }

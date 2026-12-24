@@ -1445,7 +1445,7 @@ mod tests {
             // post_metrics.engagement_fetched_at; v7 the drafts +
             // nav_history tables).
             let ver: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            assert_eq!(ver, 7);
+            assert_eq!(ver, 8);
             Ok(())
         })
         .expect("schema checks");
@@ -1636,6 +1636,7 @@ mod tests {
         let now = Utc::now();
         let mk_item = |id: &str, ts: DateTime<Utc>| inbox::InboxItem {
             item_id: id.into(),
+            account_did: String::new(),
             source: inbox::InboxSource::DirectReply,
             actor_did: "did:plc:engager".into(),
             actor_handle: None,

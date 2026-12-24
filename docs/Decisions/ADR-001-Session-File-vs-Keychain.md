@@ -34,7 +34,7 @@ Move sessions to **plain-text JSON files** under `~/Library/Application Support/
 
 - `session.json` — legacy single-account slot
 - `session-<sanitized_did>.json` — per-account slots for multi-account
-- All written via atomic `write_secret(path, data)` — write to `.tmp`, `chmod 0600`, then `rename`
+- All written via atomic `write_secret(path, data)` — write to a temp file created `0600`, fsync, then `rename`
 
 File permission `0600` (owner-only read/write) is the storage-level mitigation. The threat model:
 

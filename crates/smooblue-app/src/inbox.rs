@@ -52,7 +52,7 @@ use std::sync::OnceLock;
 
 /// Schema version embedded in `PRAGMA user_version`. Bump on
 /// every breaking change + add a migration step in [`migrate`].
-const SCHEMA_VERSION: u32 = 7;
+const SCHEMA_VERSION: u32 = 8;
 
 /// Hour-bucket granularity, in seconds. The sort uses
 /// (ts_bucket DESC, follower_count DESC, directness DESC, ts DESC)
@@ -137,6 +137,10 @@ pub struct InboxItem {
     /// ts) so ingestion is naturally idempotent: re-polling
     /// listNotifications won't double-insert.
     pub item_id: String,
+    /// The signed-in account this item was addressed to. Empty for rows
+    /// from before v8 that couldn't be attributed; those show for every
+    /// account until re-ingested.
+    pub account_did: String,
     pub source: InboxSource,
     /// DID of the actor responsible for the item (the replier, the
     /// mentioner, the quoter, the DM sender).
@@ -148,7 +152,8 @@ pub struct InboxItem {
     pub actor_display_name: Option<String>,
     pub actor_avatar: Option<String>,
     /// What the item points at:
-    /// - For replies/quotes/mentions: AT-URI of the post.
+    /// - For replies/quotes/mentions: AT-URI of the post *they* wrote,
+    ///   i.e. the one to open and to reply to.
     /// - For DMs: convo id.
     pub subject_uri: String,
     /// One-line preview text (post body / DM text), truncated to
@@ -459,6 +464,33 @@ fn migrate(conn: &Connection) -> Result<()> {
             "#,
         )?;
     }
+    if current < 8 {
+        // v8: items belong to an account, and point at the other person's
+        // post. `subject_uri` used to hold `reasonSubject`, which for
+        // replies and quotes is the user's own post, so a quick reply
+        // answered themselves. Both facts are in the stored payload.
+        conn.execute_batch(
+            r#"
+            ALTER TABLE inbox_items ADD COLUMN account_did TEXT NOT NULL DEFAULT '';
+            UPDATE inbox_items
+               SET account_did = CASE
+                       WHEN json_extract(payload_json, '$.reasonSubject') LIKE 'at://%/%'
+                       THEN substr(json_extract(payload_json, '$.reasonSubject'), 6,
+                            instr(substr(json_extract(payload_json, '$.reasonSubject'), 6), '/') - 1)
+                       ELSE '' END,
+                   subject_uri = COALESCE(json_extract(payload_json, '$.uri'), subject_uri)
+             WHERE source != 'dm' AND json_valid(payload_json);
+            UPDATE inbox_items
+               SET account_did = COALESCE((
+                       SELECT json_extract(m.value, '$.did')
+                         FROM json_each(inbox_items.payload_json, '$.members') m
+                        WHERE json_extract(m.value, '$.did') != inbox_items.actor_did
+                        LIMIT 1), '')
+             WHERE source = 'dm' AND json_valid(payload_json);
+            CREATE INDEX inbox_actor_idx ON inbox_items(actor_did);
+            "#,
+        )?;
+    }
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -492,26 +524,29 @@ pub fn set_setting(key: &str, value: &str) -> Result<()> {
     })
 }
 
-/// Insert (or update on conflict) a single inbox item. UPSERT
-/// semantics so re-polling listNotifications doesn't double-insert
-/// but DOES refresh `payload_json` if the upstream item changed.
-/// Triage state (read/archived/snoozed_until) is preserved on
-/// re-ingestion via COALESCE on the existing row.
-pub fn upsert(item: &InboxItem) -> Result<()> {
+/// Insert (or refresh) a batch of items in one transaction, returning
+/// the ids of the rows that were new or different. Re-polling the same
+/// page writes nothing. Triage state (read / archived / snoozed) on an
+/// existing row is never touched.
+pub fn upsert_all(items: &[InboxItem]) -> Result<Vec<String>> {
     with_db(|conn| {
-        conn.execute(
-            r#"
+        let tx = conn.unchecked_transaction()?;
+        let mut changed = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                r#"
             INSERT INTO inbox_items (
                 item_id, source, actor_did, actor_handle, actor_display,
                 actor_avatar, subject_uri, preview, ts, directness,
                 read, archived, snoozed_until, device_id, synced_at,
-                payload_json, actor_follower_count, ts_bucket, actor_follows_count
+                payload_json, actor_follower_count, ts_bucket, actor_follows_count,
+                account_did
             )
             VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19
+                ?16, ?17, ?18, ?19, ?20
             )
             ON CONFLICT(item_id) DO UPDATE SET
                 actor_handle         = excluded.actor_handle,
@@ -520,6 +555,7 @@ pub fn upsert(item: &InboxItem) -> Result<()> {
                 preview              = excluded.preview,
                 directness           = excluded.directness,
                 payload_json         = excluded.payload_json,
+                account_did          = excluded.account_did,
                 -- Re-ingestion CAN raise but never SILENTLY LOWERS the
                 -- cached follower count — protects against a transient
                 -- profile-fetch failure (which would write 0) blowing
@@ -527,31 +563,48 @@ pub fn upsert(item: &InboxItem) -> Result<()> {
                 actor_follower_count = MAX(actor_follower_count, excluded.actor_follower_count),
                 actor_follows_count  = MAX(actor_follows_count, excluded.actor_follows_count),
                 ts_bucket            = excluded.ts_bucket
+            WHERE inbox_items.payload_json != excluded.payload_json
+               OR inbox_items.directness   != excluded.directness
+               OR inbox_items.account_did  != excluded.account_did
             "#,
-            params![
-                item.item_id,
-                item.source.as_db_str(),
-                item.actor_did,
-                item.actor_handle,
-                item.actor_display_name,
-                item.actor_avatar,
-                item.subject_uri,
-                item.preview,
-                item.ts.to_rfc3339(),
-                item.directness,
-                item.read as i32,
-                item.archived as i32,
-                item.snoozed_until.map(|t| t.to_rfc3339()),
-                item.device_id,
-                item.synced_at.map(|t| t.to_rfc3339()),
-                item.payload_json,
-                item.actor_follower_count,
-                item.ts_bucket,
-                item.actor_follows_count,
-            ],
-        )?;
-        Ok(())
+            )?;
+            for item in items {
+                let n = stmt.execute(params![
+                    item.item_id,
+                    item.source.as_db_str(),
+                    item.actor_did,
+                    item.actor_handle,
+                    item.actor_display_name,
+                    item.actor_avatar,
+                    item.subject_uri,
+                    item.preview,
+                    item.ts.to_rfc3339(),
+                    item.directness,
+                    item.read as i32,
+                    item.archived as i32,
+                    item.snoozed_until.map(|t| t.to_rfc3339()),
+                    item.device_id,
+                    item.synced_at.map(|t| t.to_rfc3339()),
+                    item.payload_json,
+                    item.actor_follower_count,
+                    item.ts_bucket,
+                    item.actor_follows_count,
+                    item.account_did,
+                ])?;
+                if n > 0 {
+                    changed.push(item.item_id.clone());
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     })
+}
+
+/// [`upsert_all`] for one item.
+#[cfg(test)]
+pub fn upsert(item: &InboxItem) -> Result<()> {
+    upsert_all(std::slice::from_ref(item)).map(|_| ())
 }
 
 /// Update the cached follower + follows counts for every row authored
@@ -564,7 +617,8 @@ pub fn set_actor_clout(actor_did: &str, followers: i64, follows: i64) -> Result<
         conn.execute(
             "UPDATE inbox_items \
              SET actor_follower_count = ?1, actor_follows_count = ?2 \
-             WHERE actor_did = ?3",
+             WHERE actor_did = ?3 \
+               AND (actor_follower_count != ?1 OR actor_follows_count != ?2)",
             params![followers, follows, actor_did],
         )?;
         Ok(())
@@ -573,8 +627,8 @@ pub fn set_actor_clout(actor_did: &str, followers: i64, follows: i64) -> Result<
 
 /// Top of the active list (offset 0). Wrapper around
 /// [`list_active_paged`] for callers that don't need pagination.
-pub fn list_active(limit: i64) -> Result<Vec<InboxItem>> {
-    list_active_paged(limit, 0)
+pub fn list_active(account: &str, limit: i64) -> Result<Vec<InboxItem>> {
+    list_active_paged(account, limit, 0)
 }
 
 /// Offset-paged read of the active list — for scroll-load on the
@@ -583,7 +637,7 @@ pub fn list_active(limit: i64) -> Result<Vec<InboxItem>> {
 /// cycle (sort columns are all server-derived); a row that the
 /// next ingestion mutates can shift offset semantics, but for triage
 /// UX where the user is actively scrolling that's fine.
-pub fn list_active_paged(limit: i64, offset: i64) -> Result<Vec<InboxItem>> {
+pub fn list_active_paged(account: &str, limit: i64, offset: i64) -> Result<Vec<InboxItem>> {
     with_db(|conn| {
         let now = Utc::now().to_rfc3339();
         let mut stmt = conn.prepare(
@@ -591,9 +645,13 @@ pub fn list_active_paged(limit: i64, offset: i64) -> Result<Vec<InboxItem>> {
             SELECT item_id, source, actor_did, actor_handle, actor_display,
                    actor_avatar, subject_uri, preview, ts, directness,
                    read, archived, snoozed_until, device_id, synced_at,
-                   payload_json, actor_follower_count, ts_bucket, actor_follows_count
+                   -- The list never needs the raw payload, which is most
+                   -- of the row; `get` returns it.
+                   '' AS payload_json,
+                   actor_follower_count, ts_bucket, actor_follows_count, account_did
             FROM inbox_items
             WHERE archived = 0
+              AND account_did IN (?4, '')
               AND (snoozed_until IS NULL OR snoozed_until <= ?1)
             -- Pearl th-bce4fb: hour-bucket first, then follower count
             -- within bucket (so a celebrity's mention floats above a
@@ -609,7 +667,7 @@ pub fn list_active_paged(limit: i64, offset: i64) -> Result<Vec<InboxItem>> {
             LIMIT ?2 OFFSET ?3
             "#,
         )?;
-        let rows = stmt.query_map(params![now, limit, offset], row_to_item)?;
+        let rows = stmt.query_map(params![now, limit, offset, account], row_to_item)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -635,7 +693,7 @@ pub fn set_read(item_id: &str, read: bool) -> Result<()> {
 /// of rows updated so the caller can show feedback. Used by the
 /// column header "Mark all as read" action — the per-row set_read
 /// path is for click-to-open and the explicit per-row button.
-pub fn mark_all_read() -> Result<usize> {
+pub fn mark_all_read(account: &str) -> Result<usize> {
     with_db(|conn| {
         // snoozed_until is stored as RFC3339 to match list_active's
         // string-compare against Utc::now().to_rfc3339() — using
@@ -647,8 +705,9 @@ pub fn mark_all_read() -> Result<usize> {
              SET read = 1, synced_at = NULL \
              WHERE read = 0 \
                AND archived = 0 \
+               AND account_did IN (?2, '') \
                AND (snoozed_until IS NULL OR snoozed_until <= ?1)",
-            params![now],
+            params![now, account],
         )?;
         Ok(n)
     })
@@ -678,7 +737,7 @@ pub fn set_snoozed(item_id: &str, until: Option<DateTime<Utc>>) -> Result<()> {
 
 /// Count unread+non-archived+non-snoozed items — for a future badge
 /// on the rail's Inbox button.
-pub fn unread_count() -> Result<u32> {
+pub fn unread_count(account: &str) -> Result<u32> {
     with_db(|conn| {
         let now = Utc::now().to_rfc3339();
         let n: i64 = conn.query_row(
@@ -687,9 +746,10 @@ pub fn unread_count() -> Result<u32> {
             FROM inbox_items
             WHERE read = 0
               AND archived = 0
+              AND account_did IN (?2, '')
               AND (snoozed_until IS NULL OR snoozed_until <= ?1)
             "#,
-            params![now],
+            params![now, account],
             |row| row.get(0),
         )?;
         Ok(n as u32)
@@ -706,7 +766,8 @@ pub fn get(item_id: &str) -> Result<Option<InboxItem>> {
                 SELECT item_id, source, actor_did, actor_handle, actor_display,
                        actor_avatar, subject_uri, preview, ts, directness,
                        read, archived, snoozed_until, device_id, synced_at,
-                       payload_json, actor_follower_count, ts_bucket, actor_follows_count
+                       payload_json, actor_follower_count, ts_bucket, actor_follows_count,
+                       account_did
                 FROM inbox_items
                 WHERE item_id = ?1
                 "#,
@@ -754,6 +815,7 @@ fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<InboxItem> {
     })?;
     Ok(InboxItem {
         item_id: row.get("item_id")?,
+        account_did: row.get("account_did")?,
         source,
         actor_did: row.get("actor_did")?,
         actor_handle: row.get("actor_handle")?,
@@ -799,6 +861,7 @@ mod tests {
         let now = Utc::now();
         let item = InboxItem {
             item_id: "item-1".into(),
+            account_did: "did:plc:me".into(),
             source: InboxSource::DirectReply,
             actor_did: "did:plc:alice".into(),
             actor_handle: Some("alice.bsky.social".into()),
@@ -825,7 +888,7 @@ mod tests {
         assert_eq!(fetched.source, InboxSource::DirectReply);
         assert_eq!(fetched.preview.as_deref(), Some("Sounds good!"));
 
-        let active = list_active(50).expect("list");
+        let active = list_active("did:plc:me", 50).expect("list");
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].item_id, "item-1");
 
@@ -833,9 +896,80 @@ mod tests {
         let after_read = get("item-1").expect("get").expect("found");
         assert!(after_read.read);
 
+        assert!(list_active("did:plc:other", 50).unwrap().is_empty());
+        assert!(
+            upsert_all(&[item]).unwrap().is_empty(),
+            "an unchanged item must not be rewritten"
+        );
+        assert!(
+            get("item-1").unwrap().unwrap().read,
+            "triage state survives"
+        );
+
         set_archived("item-1", true).expect("set_archived");
-        let after_archive = list_active(50).expect("list");
+        let after_archive = list_active("did:plc:me", 50).expect("list");
         assert!(after_archive.is_empty(), "archived item must be hidden");
+    }
+
+    #[test]
+    fn v8_retargets_and_attributes_old_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        // Back to v7, with rows shaped the way v7 wrote them.
+        conn.execute_batch(
+            r#"
+            DROP INDEX inbox_actor_idx;
+            ALTER TABLE inbox_items DROP COLUMN account_did;
+            PRAGMA user_version = 7;
+            "#,
+        )
+        .unwrap();
+        let add = |id: &str, source: &str, subject: &str, payload: &str| {
+            conn.execute(
+                "INSERT INTO inbox_items (item_id, source, actor_did, subject_uri, ts, directness, payload_json)
+                 VALUES (?1, ?2, 'did:plc:al', ?3, '2026-01-01T00:00:00Z', 1, ?4)",
+                params![id, source, subject, payload],
+            )
+            .unwrap();
+        };
+        add(
+            "reply",
+            "direct_reply",
+            "at://did:plc:me/p/mine",
+            r#"{"uri":"at://did:plc:al/p/theirs","reasonSubject":"at://did:plc:me/p/mine"}"#,
+        );
+        add(
+            "mention",
+            "mention",
+            "at://did:plc:al/p/m",
+            r#"{"uri":"at://did:plc:al/p/m"}"#,
+        );
+        add(
+            "dm",
+            "dm",
+            "convo",
+            r#"{"members":[{"did":"did:plc:al"},{"did":"did:plc:me"}]}"#,
+        );
+        add("junk", "direct_reply", "at://x", "");
+        migrate(&conn).unwrap();
+        let row = |id: &str| -> (String, String) {
+            conn.query_row(
+                "SELECT account_did, subject_uri FROM inbox_items WHERE item_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            row("reply"),
+            ("did:plc:me".into(), "at://did:plc:al/p/theirs".into())
+        );
+        assert_eq!(
+            row("mention"),
+            (String::new(), "at://did:plc:al/p/m".into())
+        );
+        assert_eq!(row("dm"), ("did:plc:me".into(), "convo".into()));
+        assert_eq!(row("junk"), (String::new(), "at://x".into()));
     }
 
     #[test]

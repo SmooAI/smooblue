@@ -103,6 +103,19 @@ impl FeedItem {
     }
 }
 
+/// Swap a Bluesky CDN avatar for its 128px rendition.
+///
+/// The AppView hands out the 1000x1000 image. Decoded, that is ~4 MB of
+/// bitmap per avatar for a circle drawn at ~44pt, versus ~64 KB for the
+/// thumbnail. Anything that isn't a Bluesky CDN avatar is untouched.
+pub fn avatar_thumb(url: &str) -> std::borrow::Cow<'_, str> {
+    const FULL: &str = "https://cdn.bsky.app/img/avatar/";
+    match url.strip_prefix(FULL) {
+        Some(rest) => format!("https://cdn.bsky.app/img/avatar_thumbnail/{rest}").into(),
+        None => url.into(),
+    }
+}
+
 /// `app.bsky.actor.defs#profileViewDetailed` — full profile shape.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ActorProfile {

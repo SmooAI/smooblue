@@ -13,6 +13,7 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 [dependencies]
+bytes = { workspace = true }
 smooblue-theme = { workspace = true }
 smooblue-oauth = { workspace = true }
 smooblue-atproto = { workspace = true }

@@ -19,6 +19,7 @@ pub fn LoginView() -> Element {
     let mut status = use_signal(|| Status::Idle);
     let mut share_with_smoo = use_signal(|| false);
     let session = use_context::<Signal<Option<Session>>>();
+    let mut accounts = use_context::<Signal<crate::persistence::Accounts>>();
     let theme = use_context::<Signal<crate::state::ThemeMode>>();
     let theme_attr = theme.read().as_attr();
 
@@ -51,16 +52,8 @@ pub fn LoginView() -> Element {
                     // upsert into the accounts index so the user
                     // can switch back to this account later.
                     let _ = crate::persistence::save_session_for(&s.did, &s);
-                    let mut accounts = crate::persistence::load_accounts();
-                    let already = accounts.accounts.iter().any(|a| a.did == s.did);
-                    if !already {
-                        accounts.accounts.push(crate::persistence::AccountRef {
-                            did: s.did.clone(),
-                            handle: s.handle.clone(),
-                        });
-                    }
-                    accounts.active_did = Some(s.did.clone());
-                    let _ = crate::persistence::save_accounts(&accounts);
+                    accounts.with_mut(|a| a.activate(&s.did, &s.handle));
+                    let _ = crate::persistence::save_accounts(&accounts.peek());
 
                     // Remember handle so the next login pre-fills.
                     let _ = crate::persistence::save_last_handle(&entered);
@@ -80,6 +73,19 @@ pub fn LoginView() -> Element {
             }
         });
     };
+
+    // Accounts already signed in on this device: the way back after
+    // "Add another account", and after signing out of one of several.
+    let mut resume_session = session;
+    let saved: Vec<(String, String, crate::persistence::AccountRef, Session)> = accounts
+        .read()
+        .accounts
+        .iter()
+        .filter_map(|a| {
+            let session = crate::persistence::load_session_for(&a.did)?;
+            Some((a.handle.clone(), a.did.clone(), a.clone(), session))
+        })
+        .collect();
 
     rsx! {
         div { class: "login", "data-theme": "{theme_attr}",
@@ -114,6 +120,19 @@ pub fn LoginView() -> Element {
                     disabled: matches!(*status.read(), Status::Pending),
                     onclick: start_signin,
                     if matches!(*status.read(), Status::Pending) { "Opening browser…" } else { "Continue with Bluesky" }
+                }
+                for (label, key, acc, saved_session) in saved {
+                    button {
+                        key: "{key}",
+                        class: "btn btn--ghost",
+                        onclick: move |_| {
+                            let _ = crate::persistence::save_session(&saved_session);
+                            accounts.with_mut(|a| a.activate(&saved_session.did, &acc.handle));
+                            let _ = crate::persistence::save_accounts(&accounts.peek());
+                            resume_session.set(Some(saved_session.clone()));
+                        },
+                        "Continue as @{label}"
+                    }
                 }
                 match &*status.read() {
                     Status::Error(msg) => rsx! { div { class: "login__error", "{msg}" } },

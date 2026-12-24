@@ -655,10 +655,7 @@ impl AtClient {
             .session_pds_url("/xrpc/app.bsky.notification.updateSeen")
             .map_err(|e| AtError::Decode(e.to_string()))?;
         let body = serde_json::json!({ "seenAt": seen_at.to_rfc3339() });
-        // Endpoint returns an empty body on success — but post_json
-        // expects JSON, so deserialize into a serde_json::Value
-        // (accepts {}, []  or even an empty string after our
-        // body-read logic).
+        // Empty body on success; `do_json` reads that as null.
         let _: serde_json::Value = self.post_json(&url, &body).await?;
         Ok(())
     }
@@ -917,7 +914,11 @@ impl AtClient {
     /// the raw bytes (not multipart, not JSON) and Content-Type is the
     /// image's mime. The returned [`BlobRef`] is what
     /// `app.bsky.embed.images` cites.
-    pub async fn upload_blob(&self, bytes: Vec<u8>, mime: &str) -> Result<BlobRef, AtError> {
+    pub async fn upload_blob(
+        &self,
+        bytes: impl Into<bytes::Bytes>,
+        mime: &str,
+    ) -> Result<BlobRef, AtError> {
         let url = self
             .session_pds_url("/xrpc/com.atproto.repo.uploadBlob")
             .map_err(|e| AtError::Decode(e.to_string()))?;
@@ -925,7 +926,7 @@ impl AtClient {
         struct R {
             blob: BlobRef,
         }
-        let r: R = self.post_bytes(&url, bytes, mime).await?;
+        let r: R = self.post_bytes(&url, bytes.into(), mime).await?;
         Ok(r.blob)
     }
 
@@ -1404,9 +1405,12 @@ impl AtClient {
     async fn post_bytes<T: DeserializeOwned>(
         &self,
         url: &Url,
-        bytes: Vec<u8>,
+        bytes: bytes::Bytes,
         content_type: &str,
     ) -> Result<T, AtError> {
+        // The client-wide 30s timeout covers the whole request, which a
+        // 50 MB video can't meet on a home uplink. Allow for 100 KB/s.
+        let allow = Duration::from_secs(30 + bytes.len() as u64 / 100_000);
         let mut nonce = self.session.lock().dpop_nonce.clone();
         for _ in 0..2 {
             let (access, dpop_key) = {
@@ -1424,6 +1428,7 @@ impl AtClient {
                 .header("Authorization", format!("DPoP {}", access))
                 .header("DPoP", proof)
                 .header("Content-Type", content_type)
+                .timeout(allow)
                 .body(bytes.clone())
                 .send()
                 .await?;
@@ -1564,7 +1569,14 @@ impl AtClient {
 
             if status.is_success() {
                 let resp_body = resp.text().await?;
-                return serde_json::from_str(&resp_body).map_err(AtError::from);
+                // Procedures with no output (muteActor, updateSeen,
+                // createBookmark, …) answer 200 with an empty body.
+                let json = if resp_body.trim().is_empty() {
+                    "null"
+                } else {
+                    resp_body.as_str()
+                };
+                return serde_json::from_str(json).map_err(AtError::from);
             }
 
             let resp_body = match resp.text().await {
@@ -1716,6 +1728,21 @@ mod tests {
         );
         let rec = client.create_post("hello smooblue").await.unwrap();
         assert_eq!(rec.uri, "at://did:plc:test/app.bsky.feed.post/abc");
+    }
+
+    #[tokio::test]
+    async fn empty_success_body_is_success() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/app.bsky.graph.muteActor"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let client = AtClient::new(
+            fake_session(&server.uri()),
+            Url::parse(&server.uri()).unwrap(),
+        );
+        client.mute_actor("did:plc:x").await.unwrap();
     }
 
     #[tokio::test]

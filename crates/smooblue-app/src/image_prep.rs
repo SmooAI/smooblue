@@ -11,7 +11,7 @@
 use anyhow::{Context, Result};
 use base64::Engine;
 use image::imageops::FilterType;
-use image::{ImageEncoder, ImageReader};
+use image::{ImageDecoder, ImageEncoder, ImageReader};
 use std::path::Path;
 
 /// Bluesky's uploadBlob hard limit is 1,000,000 bytes. We aim for
@@ -27,7 +27,7 @@ const THUMB_DIM: u32 = 320;
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreparedImage {
     /// JPEG bytes ready for uploadBlob.
-    pub bytes: Vec<u8>,
+    pub bytes: bytes::Bytes,
     pub mime: String,
     pub width: u32,
     pub height: u32,
@@ -38,14 +38,50 @@ pub struct PreparedImage {
 
 /// Read + prepare an image from disk for upload.
 pub fn prepare_from_path(path: &Path) -> Result<PreparedImage> {
-    let reader = ImageReader::open(path)
-        .with_context(|| format!("opening {}", path.display()))?
-        .with_guessed_format()
-        .with_context(|| format!("sniffing format of {}", path.display()))?;
-    let img = reader
-        .decode()
-        .with_context(|| format!("decoding {}", path.display()))?;
-    prepare_from_image(img)
+    let is_heic = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("heic"));
+    if is_heic {
+        return prepare_from_image(decode(&heic_to_jpeg(path)?)?);
+    }
+    let data = std::fs::read(path).with_context(|| format!("opening {}", path.display()))?;
+    prepare_from_image(decode(&data).with_context(|| format!("decoding {}", path.display()))?)
+}
+
+/// Decode, turning the picture the way the camera was held. Phones store
+/// that as an EXIF tag, which re-encoding drops.
+fn decode(data: &[u8]) -> Result<image::DynamicImage> {
+    let mut decoder = ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut img = image::DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
+/// iPhone photos are HEIC, which the `image` crate can't read; macOS
+/// ships a converter.
+#[cfg(target_os = "macos")]
+fn heic_to_jpeg(path: &Path) -> Result<Vec<u8>> {
+    let path = path.canonicalize()?;
+    let out = std::env::temp_dir().join(format!("smooblue-{}.jpg", uuid::Uuid::new_v4()));
+    let run = std::process::Command::new("/usr/bin/sips")
+        .args(["-s", "format", "jpeg"])
+        .arg(&path)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .context("running sips")?;
+    let data = std::fs::read(&out);
+    let _ = std::fs::remove_file(&out);
+    anyhow::ensure!(run.status.success(), "couldn't convert this HEIC photo");
+    data.context("couldn't convert this HEIC photo")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn heic_to_jpeg(_: &Path) -> Result<Vec<u8>> {
+    anyhow::bail!("HEIC photos aren't supported on this system; convert to JPEG first")
 }
 
 /// Same as [`prepare_from_path`] but takes an already-decoded image.
@@ -82,7 +118,7 @@ pub fn prepare_from_image(img: image::DynamicImage) -> Result<PreparedImage> {
     );
 
     Ok(PreparedImage {
-        bytes,
+        bytes: bytes.into(),
         mime: "image/jpeg".into(),
         width: current.width(),
         height: current.height(),
@@ -102,7 +138,18 @@ fn downscale_to_max(img: &image::DynamicImage, max_dim: u32) -> image::DynamicIm
 }
 
 fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> {
-    let rgb = img.to_rgb8();
+    // JPEG has no transparency; lay see-through areas over white rather
+    // than exposing whatever colour (usually black) sits underneath.
+    let rgb = if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            let over = |c: u8| ((c as u32 * a as u32 + 255 * (255 - a as u32)) / 255) as u8;
+            image::Rgb([over(r), over(g), over(b)])
+        })
+    } else {
+        img.to_rgb8()
+    };
     let mut buf = Vec::with_capacity(64 * 1024);
     let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
     encoder
@@ -137,6 +184,29 @@ mod tests {
             }
         }
         image::DynamicImage::ImageRgb8(img)
+    }
+
+    #[test]
+    fn transparent_areas_become_white() {
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::new(32, 32));
+        let out = prepare_from_image(img).unwrap();
+        let px = decode(&out.bytes).unwrap().to_rgb8().get_pixel(16, 16).0;
+        assert!(px.iter().all(|c| *c > 250), "{px:?}");
+    }
+
+    #[test]
+    fn exif_rotation_is_applied() {
+        let jpeg = encode_jpeg(&synth(40, 20), 90).unwrap();
+        // APP1 with one IFD entry: Orientation (0x0112) = 6, rotate 90.
+        let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01".to_vec();
+        exif.extend([0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]);
+        let mut rotated = jpeg[..2].to_vec();
+        rotated.extend([0xFF, 0xE1]);
+        rotated.extend(((exif.len() + 2) as u16).to_be_bytes());
+        rotated.extend(&exif);
+        rotated.extend(&jpeg[2..]);
+        let img = decode(&rotated).unwrap();
+        assert_eq!((img.width(), img.height()), (20, 40));
     }
 
     #[test]

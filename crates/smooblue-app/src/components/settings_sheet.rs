@@ -28,9 +28,8 @@ pub fn SettingsSheet(open: Signal<bool>) -> Element {
     let mut open_signout = open;
     let mut accounts_for_signout = use_context::<Signal<persistence::Accounts>>();
     let sign_out = move |_| {
-        // Pull the active DID *before* we wipe the legacy slot so
-        // we can also drop the keyed keyring entry for that account.
-        let active = accounts_for_signout.read().active_did.clone();
+        // Sign out the account that's actually live.
+        let active = session.peek().as_ref().map(|s| s.did.clone());
         let _ = persistence::clear_session();
         if let Some(did) = active {
             let _ = persistence::delete_session_for(&did);
@@ -234,8 +233,12 @@ fn AccountSwitcher() -> Element {
     let active_did = snapshot.active_did.clone();
 
     // Switch to a different already-signed-in account.
+    let mut switch_error = use_signal(|| None::<String>);
     let switch_to = move |did: String| {
         let Some(s) = persistence::load_session_for(&did) else {
+            switch_error.set(Some(
+                "That account's sign-in has expired. Add it again to keep using it.".into(),
+            ));
             return;
         };
         // Also update the legacy single-slot keyring so anything
@@ -330,6 +333,9 @@ fn AccountSwitcher() -> Element {
                     }
                 }
             }
+        }
+        if let Some(e) = switch_error.read().as_ref() {
+            p { class: "moderation__empty", "{e}" }
         }
         button { class: "btn btn--ghost",
             onclick: add_account,
@@ -477,7 +483,7 @@ fn ModerationRow(
     rsx! {
         div { class: "moderation__row",
             if let Some(url) = &avatar {
-                img { class: "moderation__avatar", src: "{url}",
+                img { class: "moderation__avatar", src: "{smooblue_atproto::avatar_thumb(&url)}",
                     loading: "lazy", decoding: "async" }
             } else {
                 div { class: "moderation__avatar moderation__avatar--blank" }

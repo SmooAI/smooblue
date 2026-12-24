@@ -183,7 +183,7 @@ fn ActorRow(actor: PostAuthor) -> Element {
         button { class: "actor-row", onclick: onclick,
             div { class: "actor-row__avatar",
                 if let Some(url) = avatar {
-                    img { loading: "lazy", decoding: "async", src: "{url}", alt: "{handle}" }
+                    img { loading: "lazy", decoding: "async", src: "{smooblue_atproto::avatar_thumb(&url)}", alt: "{handle}" }
                 } else {
                     div { class: "actor-row__avatar-placeholder",
                         icons::User { size: icons::Size::Sm }

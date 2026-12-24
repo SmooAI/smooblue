@@ -47,11 +47,20 @@ pub fn PostCard(
     // Combine server state + optimistic intent. Optimistic always wins
     // for `liked`/`reposted` while it has an explicit Some(_) — that's the
     // whole point of the optimistic flip. The next poll cycle reconciles.
-    let opt_state = optimistic
+    // Memoized per URI so liking one post doesn't re-render every card.
+    let uri_dep = post_uri.clone();
+    let opt_state = use_memo(use_reactive!(|(uri_dep,)| optimistic
         .read()
-        .get(&post_uri)
+        .get(&uri_dep)
         .cloned()
-        .unwrap_or_default();
+        .unwrap_or_default()))
+    .read()
+    .clone();
+    let uri_dep = post_uri.clone();
+    let is_deleted = use_memo(use_reactive!(|(uri_dep,)| deleted_posts
+        .read()
+        .0
+        .contains(&uri_dep)));
 
     let is_liked = match opt_state.liked {
         Some(b) => b,
@@ -170,7 +179,9 @@ pub fn PostCard(
     // Click an avatar → open the profile sheet (modal with banner +
     // bio + follow + recent posts). The sheet itself has an
     // "Add as column" button if the user wants a permanent column.
-    let open_profile = move |_evt: MouseEvent| {
+    let open_profile = move |evt: MouseEvent| {
+        // Some parents (thread replies, search rows) are clickable too.
+        evt.stop_propagation();
         profile_focus.set(ProfileFocus(Some(actor_did.clone())));
     };
 
@@ -206,8 +217,13 @@ pub fn PostCard(
         }
         let post_uri_owned = post_uri_l.clone();
         let post_cid_owned = post_cid_l.clone();
-        spawn(async move {
+        // Outlives the card: closing the sheet right after the click
+        // must not cancel the write.
+        spawn_forever(async move {
             let Some(client) = fresh_client(session).await else {
+                if let Some(entry) = optimistic.write().get_mut(&post_uri_owned) {
+                    entry.liked = None;
+                }
                 return;
             };
             if want_liked {
@@ -264,11 +280,16 @@ pub fn PostCard(
             .bookmarked = Some(want);
         let uri = post_uri_b.clone();
         let cid = post_cid_b.clone();
-        spawn(async move {
+        // Outlives the card: closing the sheet right after the click
+        // must not cancel the write.
+        spawn_forever(async move {
             if crate::demo::is_active() {
                 return;
             }
             let Some(client) = fresh_client(session).await else {
+                if let Some(entry) = optimistic.write().get_mut(&uri) {
+                    entry.bookmarked = None;
+                }
                 return;
             };
             let result = if want {
@@ -307,8 +328,13 @@ pub fn PostCard(
         }
         let post_uri_owned = post_uri_r.clone();
         let post_cid_owned = post_cid_r.clone();
-        spawn(async move {
+        // Outlives the card: closing the sheet right after the click
+        // must not cancel the write.
+        spawn_forever(async move {
             let Some(client) = fresh_client(session).await else {
+                if let Some(entry) = optimistic.write().get_mut(&post_uri_owned) {
+                    entry.reposted = None;
+                }
                 return;
             };
             if want_reposted {
@@ -392,7 +418,7 @@ pub fn PostCard(
 
     // Optimistically removed after a successful delete — render nothing.
     // (All hooks above have already run, so this early return is safe.)
-    if deleted_posts.read().0.contains(&post_uri) {
+    if *is_deleted.read() {
         return rsx! { Fragment {} };
     }
 
@@ -452,7 +478,7 @@ pub fn PostCard(
                     // column scroll. The bytes are already in the
                     // WebKit image cache after first paint, so eager
                     // pays nothing on the re-scroll path.
-                    img { loading: "eager", decoding: "async", src: "{url}", alt: "{handle}" }
+                    img { loading: "eager", decoding: "async", src: "{smooblue_atproto::avatar_thumb(&url)}", alt: "{handle}" }
                 }
             }
             div { class: "post__body",

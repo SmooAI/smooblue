@@ -32,7 +32,8 @@
 use crate::history::{self, NavHistory, NavKind};
 use crate::state::{
     add_column_unique, AnalyticsExpanded, ColumnSpec, ComposeContext, EngagementFocus, FocusedItem,
-    KeyboardHelp, LightboxFocus, PendingChord, ProfileFocus, ThreadFocus,
+    KeyboardHelp, LightboxFocus, MessagesFocus, PendingChord, ProfileEditOpen, ProfileFocus,
+    ReportFocus, ThreadFocus,
 };
 use dioxus::prelude::*;
 use smooblue_oauth::Session;
@@ -57,6 +58,9 @@ pub struct KeyContext {
     pub analytics_expanded: Signal<AnalyticsExpanded>,
     pub nav: Signal<NavHistory>,
     pub history_open: Signal<bool>,
+    pub messages: Signal<MessagesFocus>,
+    pub report: Signal<ReportFocus>,
+    pub profile_edit: Signal<ProfileEditOpen>,
 }
 
 /// `true` when any modal sheet is open. Used to skip vim shortcuts
@@ -73,6 +77,9 @@ pub fn any_modal_open(ctx: &KeyContext) -> bool {
         || ctx.help.read().0
         || ctx.analytics_expanded.read().0
         || *ctx.history_open.read()
+        || ctx.messages.read().0.is_some()
+        || ctx.report.read().0.is_some()
+        || ctx.profile_edit.read().0
 }
 
 /// Close whichever modal is on top. Esc handler.
@@ -102,6 +109,19 @@ pub fn close_top_modal(ctx: &mut KeyContext) {
     }
     if *ctx.history_open.read() {
         ctx.history_open.set(false);
+        return;
+    }
+    // These open on top of a profile or thread.
+    if ctx.report.read().0.is_some() {
+        ctx.report.set(ReportFocus(None));
+        return;
+    }
+    if ctx.profile_edit.read().0 {
+        ctx.profile_edit.set(ProfileEditOpen(false));
+        return;
+    }
+    if ctx.messages.read().0.is_some() {
+        ctx.messages.set(MessagesFocus(None));
         return;
     }
     // Innermost-first close order — engagement / profile / thread

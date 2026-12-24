@@ -196,6 +196,18 @@ pub fn Column(spec: ColumnSpec) -> Element {
     // the scroll-anchor block in that loop. Updated on every scroll
     // tick and once on mount via a `document::eval` round-trip.
     let mut viewport = use_signal(|| (0.0_f64, 0.0_f64, 0.0_f64));
+    // Exact scroll offset, updated on every scroll tick and only ever
+    // `peek`ed. `viewport` drives rendering, so it moves in coarse steps
+    // (see `viewport_moved`); anything that needs the true position
+    // ("is the reader at the top?") asks this one.
+    let mut scroll_pos = use_signal(|| 0.0_f64);
+    // A fresh top page that no longer joins up with what's on screen
+    // (the Mac slept, the network was down), held back because the
+    // reader is mid-feed. See the gap handling in the polling loop.
+    let mut held_page = use_signal::<Option<(Vec<FeedItem>, Option<String>)>>(|| None);
+    // Bumped whenever the feed is replaced wholesale, so a `fetch_more`
+    // that started against the old feed knows to drop its result.
+    let mut feed_gen = use_signal(|| 0u64);
     // Measured per-row heights keyed by the row's stable key (post URI,
     // notif group key, …). Feeds `measured_virtual_range` so the
     // virtualized window + spacers track real content heights instead
@@ -203,7 +215,7 @@ pub fn Column(spec: ColumnSpec) -> Element {
     // on mixed feeds. Rows the user hasn't scrolled past yet fall back
     // to the per-kind estimate until measured. Updated from the same
     // scroll/mount eval that reads viewport geometry.
-    let row_heights = use_signal::<HashMap<String, f64>>(HashMap::new);
+    let mut row_heights = use_signal::<HashMap<String, f64>>(HashMap::new);
     // Per-column fuzzy filter input. Empty string = show everything.
     // Match is case-insensitive substring on (text, author handle,
     // author displayName, reposter displayName, parent handle). No
@@ -307,107 +319,115 @@ pub fn Column(spec: ColumnSpec) -> Element {
                 let interval = effective.unwrap_or(fallback);
                 match fetch_page(&kind, session_sig, None, &mut subjects_cache).await {
                     Ok(fresh) => {
-                        error.set(None);
-                        loading.set(false);
+                        // Writing a signal wakes its subscribers even when
+                        // the value is the same, so only write on change:
+                        // a poll that brings nothing new renders nothing.
+                        if error.peek().is_some() {
+                            error.set(None);
+                        }
+                        if *loading.peek() {
+                            loading.set(false);
+                        }
                         // Merge the fresh page into whatever we already
                         // have. First-fetch: just install. Subsequent
                         // polls: prepend new items, preserve tail.
-                        // How many genuinely-new rows get prepended at the
-                        // head this poll (same dedupe key `merge_top_page`
-                        // uses) — drives the scroll-anchor adjustment below.
-                        let mut prepended_rows = 0usize;
-                        let merged = match (data.peek().clone(), fresh.data) {
-                            (_, ColumnData::Empty) => ColumnData::Empty,
-                            (ColumnData::Posts(existing), ColumnData::Posts(new_page)) => {
-                                let existing_keys: std::collections::HashSet<String> =
-                                    existing.iter().map(feed_item_key).collect();
-                                prepended_rows = new_page
-                                    .iter()
-                                    .filter(|&it| !existing_keys.contains(&feed_item_key(it)))
-                                    .count();
-                                ColumnData::Posts(merge_top_page(
-                                    existing,
-                                    new_page,
-                                    MAX_POSTS_PER_COLUMN,
-                                ))
+                        let is_feed =
+                            matches!(&*data.peek(), ColumnData::Posts(p) if !p.is_empty());
+                        match fresh.data {
+                            // Posts: planned against the live list without
+                            // cloning it, then applied in place.
+                            ColumnData::Posts(new_page) if is_feed => {
+                                let plan = match &*data.peek() {
+                                    ColumnData::Posts(existing) => {
+                                        plan_top_merge(existing, new_page)
+                                    }
+                                    _ => unreachable!("checked by is_feed"),
+                                };
+                                let cur_top = *scroll_pos.peek();
+                                let at_top = cur_top <= SCROLL_ANCHOR_MIN_PX;
+                                if plan.disjoint && is_chronological(&kind) {
+                                    // More than a page arrived since the last
+                                    // poll. Prepending would silently hide the
+                                    // posts in between, so start over from the
+                                    // fresh page; scrolling down refills. If
+                                    // the reader is mid-feed, hold it until
+                                    // they go back to the top.
+                                    if at_top {
+                                        held_page.set(None);
+                                        feed_gen.with_mut(|g| *g += 1);
+                                        data.set(ColumnData::Posts(plan.prepend));
+                                        next_cursor.set(fresh.cursor.clone());
+                                        at_end.set(false);
+                                    } else {
+                                        held_page.set(Some((plan.prepend, fresh.cursor.clone())));
+                                    }
+                                } else if !plan.is_noop() {
+                                    // Scroll anchoring: when the reader is
+                                    // mid-feed, note which row they're on so it
+                                    // can be put back after rows land above it.
+                                    let prepended = plan.prepend.len();
+                                    let anchor = if prepended > 0 && !at_top {
+                                        Some(read_anchor(&col_id).await)
+                                    } else {
+                                        None
+                                    };
+                                    let delta_px =
+                                        prepended as f64 * estimated_row_height_px(&kind);
+                                    if anchor.is_some() {
+                                        // Move the virtual window with the
+                                        // content so the anchor row is among
+                                        // the rows about to be rendered.
+                                        viewport.with_mut(|v| v.0 += delta_px);
+                                        scroll_pos.with_mut(|v| *v += delta_px);
+                                    }
+                                    if let ColumnData::Posts(items) = &mut *data.write() {
+                                        plan.apply(items, MAX_POSTS_PER_COLUMN);
+                                    }
+                                    if let Some(anchor) = anchor {
+                                        restore_anchor(&col_id, anchor, delta_px);
+                                    }
+                                }
                             }
-                            // Notifications: top-poll merges new groups
-                            // at the head (and grows existing groups
-                            // with new items) so paginated scrollback
-                            // below survives the 15s refresh cycle.
-                            (
-                                ColumnData::Notifications {
-                                    groups: existing_groups,
-                                    subjects: existing_subjects,
-                                },
-                                ColumnData::Notifications {
-                                    groups: new_groups,
-                                    subjects: new_subjects,
-                                },
-                            ) => {
+                            // Notifications: top-poll merges new groups at
+                            // the head (and grows existing groups with new
+                            // items) so paginated scrollback survives.
+                            ColumnData::Notifications {
+                                groups: new_groups,
+                                subjects: new_subjects,
+                            } => {
+                                let (groups, mut subjects) = match &*data.peek() {
+                                    ColumnData::Notifications { groups, subjects } => {
+                                        (groups.clone(), subjects.clone())
+                                    }
+                                    _ => Default::default(),
+                                };
                                 // New subjects win on conflict — they're
                                 // fresher than anything in scrollback.
-                                let mut merged_subjects = existing_subjects;
-                                for (k, v) in new_subjects {
-                                    merged_subjects.insert(k, v);
-                                }
-                                let merged_groups = merge_top_notif_groups(
-                                    existing_groups,
-                                    new_groups,
-                                    MAX_NOTIF_GROUPS_PER_COLUMN,
-                                );
-                                ColumnData::Notifications {
-                                    groups: merged_groups,
-                                    subjects: merged_subjects,
+                                subjects.extend(new_subjects);
+                                let merged = ColumnData::Notifications {
+                                    groups: merge_top_notif_groups(
+                                        groups,
+                                        new_groups,
+                                        MAX_NOTIF_GROUPS_PER_COLUMN,
+                                    ),
+                                    subjects,
+                                };
+                                if *data.peek() != merged {
+                                    data.set(merged);
                                 }
                             }
-                            // Suggestions / Messages / Inbox: top-poll
-                            // replaces wholesale (single page or
-                            // local-DB read).
-                            (_, other) => other,
-                        };
-                        // Scroll anchoring. When the user has scrolled down
-                        // into the feed, a top-poll that prepends N rows must
-                        // not shove their read position around. Grow the feed
-                        // *upward* instead: bump the virtual viewport and the
-                        // real `scrollTop` by the prepended rows' height, so
-                        // the scrollbar lengthens at the top while the visible
-                        // content stays put. Near the top (scroll_top within
-                        // SCROLL_ANCHOR_MIN_PX) we skip this so fresh posts
-                        // simply appear in view. Posts-only: notification
-                        // groups merge in-place (existing groups grow) so the
-                        // prepend count doesn't map cleanly to a row height.
-                        let cur_top = viewport.peek().0;
-                        if !first_fetch && prepended_rows > 0 && cur_top > SCROLL_ANCHOR_MIN_PX {
-                            let delta_px = prepended_rows as f64 * estimated_row_height_px(&kind);
-                            // Bump the virtual window first so the re-render
-                            // slices around the corrected position (no stale-
-                            // window flash) ...
-                            viewport.with_mut(|v| v.0 += delta_px);
-                            data.set(merged);
-                            // ... then nudge the real DOM scrollTop to match,
-                            // inside rAF so it lands after the new rows reflow
-                            // (avoids clamping against a not-yet-grown height).
-                            let sel = format!("[data-column-body=\"{col_id}\"]");
-                            spawn(async move {
-                                let mut eval = dioxus::document::eval(&format!(
-                                    r#"
-                                    const el = document.querySelector({sel});
-                                    if (el) {{
-                                        requestAnimationFrame(() => {{
-                                            el.scrollTop += {delta};
-                                            dioxus.send(true);
-                                        }});
-                                    }} else {{ dioxus.send(false); }}
-                                    "#,
-                                    sel = serde_json::to_string(&sel)
-                                        .unwrap_or_else(|_| "\"\"".to_string()),
-                                    delta = delta_px,
-                                ));
-                                let _: bool = eval.recv().await.unwrap_or(false);
-                            });
-                        } else {
-                            data.set(merged);
+                            // First feed page / Suggestions / Messages /
+                            // Inbox / Analytics: replace wholesale.
+                            other => {
+                                if *data.peek() != other {
+                                    data.set(other);
+                                }
+                            }
+                        }
+                        // Measured heights outlive their rows; drop the ones
+                        // whose post has left the column.
+                        if row_heights.peek().len() > MAX_POSTS_PER_COLUMN * 2 {
+                            row_heights.write().clear();
                         }
                         // Save the cursor from the top page — the FIRST
                         // top-poll's cursor tells us where to start
@@ -480,53 +500,69 @@ pub fn Column(spec: ColumnSpec) -> Element {
             _ => return,
         };
         let kind = kind_for_more.clone();
+        let started_gen = *feed_gen.peek();
         loading_more.set(true);
         spawn(async move {
             match fetch_page(&kind, session, Some(cursor), &mut HashMap::new()).await {
                 Ok(more) => {
+                    if *feed_gen.peek() != started_gen {
+                        // The feed was replaced while this page was in
+                        // flight; it belongs below a list that's gone.
+                        loading_more.set(false);
+                        return;
+                    }
+                    let more = match more {
+                        Page {
+                            data: ColumnData::Posts(new_page),
+                            cursor,
+                        } => {
+                            if let ColumnData::Posts(items) = &mut *data.write() {
+                                append_bottom_page(items, new_page, MAX_POSTS_PER_COLUMN);
+                            }
+                            Page {
+                                data: ColumnData::Empty,
+                                cursor,
+                            }
+                        }
+                        other => other,
+                    };
                     // Drop the immutable borrow on `data` before we
                     // call `data.set` — Dioxus tracks signal borrows
                     // dynamically and a held read-guard during a
                     // write panics.
-                    let existing_snap = data.peek().clone();
-                    match (existing_snap, more.data) {
-                        (ColumnData::Posts(existing), ColumnData::Posts(new_page)) => {
-                            data.set(ColumnData::Posts(append_bottom_page(
-                                existing,
-                                new_page,
-                                MAX_POSTS_PER_COLUMN,
-                            )));
+                    let existing_snap = match &more.data {
+                        ColumnData::Empty => ColumnData::Empty,
+                        _ => data.peek().clone(),
+                    };
+                    if let (
+                        ColumnData::Notifications {
+                            groups: existing_groups,
+                            subjects: existing_subjects,
+                        },
+                        ColumnData::Notifications {
+                            groups: new_groups,
+                            subjects: new_subjects,
+                        },
+                    ) = (existing_snap, more.data)
+                    {
+                        // Merge newly-hydrated subjects (post views
+                        // referenced by the older notifications).
+                        // Existing wins on conflict — top-poll just
+                        // ran and is fresher than anything we'd
+                        // pull from a backfill page.
+                        let mut merged_subjects = existing_subjects;
+                        for (k, v) in new_subjects {
+                            merged_subjects.entry(k).or_insert(v);
                         }
-                        (
-                            ColumnData::Notifications {
-                                groups: existing_groups,
-                                subjects: existing_subjects,
-                            },
-                            ColumnData::Notifications {
-                                groups: new_groups,
-                                subjects: new_subjects,
-                            },
-                        ) => {
-                            // Merge newly-hydrated subjects (post views
-                            // referenced by the older notifications).
-                            // Existing wins on conflict — top-poll just
-                            // ran and is fresher than anything we'd
-                            // pull from a backfill page.
-                            let mut merged_subjects = existing_subjects;
-                            for (k, v) in new_subjects {
-                                merged_subjects.entry(k).or_insert(v);
-                            }
-                            let merged_groups = append_bottom_notif_groups(
-                                existing_groups,
-                                new_groups,
-                                MAX_NOTIF_GROUPS_PER_COLUMN,
-                            );
-                            data.set(ColumnData::Notifications {
-                                groups: merged_groups,
-                                subjects: merged_subjects,
-                            });
-                        }
-                        _ => {}
+                        let merged_groups = append_bottom_notif_groups(
+                            existing_groups,
+                            new_groups,
+                            MAX_NOTIF_GROUPS_PER_COLUMN,
+                        );
+                        data.set(ColumnData::Notifications {
+                            groups: merged_groups,
+                            subjects: merged_subjects,
+                        });
                     }
                     if more.cursor.is_none() {
                         at_end.set(true);
@@ -559,11 +595,14 @@ pub fn Column(spec: ColumnSpec) -> Element {
         let kind = kind_for_scroll.clone();
         scroll_check_pending.set(true);
         spawn(async move {
-            let mut eval = dioxus::document::eval(&probe_js(&sel));
+            let mut eval = dioxus::document::eval(&scroll_probe_js(&sel, viewport.peek().0));
             let v: serde_json::Value = eval.recv().await.unwrap_or(serde_json::Value::Null);
             scroll_check_pending.set(false);
             if let Some((st, ch, sh)) = parse_probe_geometry(&v) {
-                viewport.set((st, ch, sh));
+                scroll_pos.set(st);
+                if viewport_moved(*viewport.peek(), (st, ch, sh)) {
+                    viewport.set((st, ch, sh));
+                }
                 apply_measured_heights(&v, row_heights);
                 // Infinite-scroll trigger: within 600px of bottom.
                 let dist = sh - st - ch;
@@ -617,9 +656,10 @@ pub fn Column(spec: ColumnSpec) -> Element {
         let mut data_for_mark = data;
         Some(use_callback(move |_: ()| {
             spawn(async move {
-                let res = tokio::task::spawn_blocking(|| {
-                    crate::inbox::mark_all_read()?;
-                    crate::inbox::list_active(500)
+                let me = my_did(session);
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::inbox::mark_all_read(&me)?;
+                    crate::inbox::list_active(&me, 500)
                 })
                 .await
                 .unwrap_or_else(|e| Err(anyhow::anyhow!("blocking task panicked: {e}")));
@@ -711,6 +751,14 @@ pub fn Column(spec: ColumnSpec) -> Element {
                         let sel = body_selector.clone();
                         move |_| {
                             viewport.with_mut(|v| v.0 = 0.0);
+                            scroll_pos.set(0.0);
+                            let held = held_page.write().take();
+                            if let Some((items, cursor)) = held {
+                                feed_gen.with_mut(|g| *g += 1);
+                                data.set(ColumnData::Posts(items));
+                                next_cursor.set(cursor);
+                                at_end.set(false);
+                            }
                             let sel = serde_json::to_string(&sel)
                                 .unwrap_or_else(|_| "\"\"".to_string());
                             spawn(async move {
@@ -721,7 +769,7 @@ pub fn Column(spec: ColumnSpec) -> Element {
                         }
                     },
                     icons::ArrowUp { size: icons::Size::Sm }
-                    "Top"
+                    if held_page.read().is_some() { "New posts" } else { "Top" }
                 }
             }
             // Filter input — slides in below the header when the
@@ -1133,6 +1181,33 @@ fn probe_js(sel: &str) -> String {
     )
 }
 
+/// [`probe_js`] for a scroll in progress: the page holds its answer until
+/// the column has moved a quarter viewport from `from`, or has stopped.
+/// Without the wait every animation frame costs a round trip to Rust, a
+/// layout flush and a measurement of each row, nearly all of it thrown
+/// away by [`viewport_moved`].
+fn scroll_probe_js(sel: &str, from: f64) -> String {
+    format!(
+        r#"
+        const body = document.querySelector({sel});
+        if (body) {{
+            const step = body.clientHeight / 4;
+            let last = body.scrollTop, still = 0;
+            while (body.isConnected && still < 6 && last > 0
+                   && Math.abs(last - {from}) < step) {{
+                await new Promise(function(r) {{ setTimeout(r, 16); }});
+                const now = body.scrollTop;
+                still = now === last ? still + 1 : 0;
+                last = now;
+            }}
+        }}
+        {probe}
+        "#,
+        sel = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string()),
+        probe = probe_js(sel),
+    )
+}
+
 /// Pull `(scroll_top, client_h, scroll_h)` out of a [`probe_js`]
 /// response. `None` for a missing body / malformed payload.
 fn parse_probe_geometry(v: &serde_json::Value) -> Option<(f64, f64, f64)> {
@@ -1144,6 +1219,76 @@ fn parse_probe_geometry(v: &serde_json::Value) -> Option<(f64, f64, f64)> {
         return None;
     }
     Some((st, ch, sh))
+}
+
+/// Whether a scroll moved far enough to re-render the column. The
+/// rendered window carries 1.5 viewports of slack on each side, so a
+/// quarter-viewport step never exposes a blank, and most scroll ticks
+/// cost nothing. Arriving at the top or resizing always counts.
+fn viewport_moved(old: (f64, f64, f64), new: (f64, f64, f64)) -> bool {
+    let at_top = |v: f64| v <= SCROLL_ANCHOR_MIN_PX;
+    (old.1 - new.1).abs() > 0.5
+        || at_top(old.0) != at_top(new.0)
+        || (old.0 - new.0).abs() > new.1 * 0.25
+}
+
+/// The first row at least partly in view, as `(row key, offset from the
+/// top of the column body)`. `None` if the column isn't in the DOM.
+async fn read_anchor(col_id: &str) -> Option<(String, f64)> {
+    let sel = js_str(&format!("[data-column-body=\"{col_id}\"]"));
+    dioxus::document::eval(&format!(
+        r#"
+        const el = document.querySelector({sel});
+        let hit = null;
+        if (el) {{
+            const top = el.getBoundingClientRect().top;
+            for (const r of el.querySelectorAll('[data-row-key]')) {{
+                const b = r.getBoundingClientRect();
+                if (b.bottom > top) {{ hit = [r.getAttribute('data-row-key'), b.top - top]; break; }}
+            }}
+        }}
+        dioxus.send(hit);
+        "#
+    ))
+    .recv()
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Put the anchor row back where it was once the prepended rows have
+/// rendered. Rows vary a lot in height, so this measures the row rather
+/// than trusting the per-kind estimate; `fallback_px` covers the case
+/// where the row fell outside the rendered window.
+fn restore_anchor(col_id: &str, anchor: Option<(String, f64)>, fallback_px: f64) {
+    let sel = js_str(&format!("[data-column-body=\"{col_id}\"]"));
+    let (key, offset) = anchor.unwrap_or_default();
+    let key = js_str(&key);
+    let _ = dioxus::document::eval(&format!(
+        r#"
+        const el = document.querySelector({sel});
+        if (el) requestAnimationFrame(() => {{
+            const row = Array.from(el.querySelectorAll('[data-row-key]'))
+                .find((r) => r.getAttribute('data-row-key') === {key});
+            el.scrollTop += row
+                ? row.getBoundingClientRect().top - el.getBoundingClientRect().top - {offset}
+                : {fallback_px};
+        }});
+        "#
+    ));
+}
+
+fn my_did(session: Signal<Option<Session>>) -> String {
+    session
+        .peek()
+        .as_ref()
+        .map(|s| s.did.clone())
+        .unwrap_or_default()
+}
+
+/// A string as a JS literal.
+fn js_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 /// Fold measured row heights from a [`probe_js`] response into the
@@ -1254,7 +1399,7 @@ fn ConvoRow(convo: smooblue_atproto::ConvoView, me: String) -> Element {
             onclick: onclick,
             div { class: "convo-row__avatar",
                 if let Some(u) = avatar.as_ref() {
-                    img { src: "{u}", alt: "" }
+                    img { src: "{smooblue_atproto::avatar_thumb(&u)}", alt: "" }
                 } else {
                     div { class: "convo-row__avatar-placeholder" }
                 }
@@ -1450,16 +1595,20 @@ fn InboxRow(item: crate::inbox::InboxItem) -> Element {
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             } else {
-                // Plain-text reply to the subject post. We only need the
-                // post's cid; mirror the composer's root = parent = target
-                // simplification (see compose.rs / ReplyRef docs).
+                // Plain-text reply to the subject post.
                 match client.get_posts(std::slice::from_ref(&subject)).await {
                     Ok(posts) => match posts.into_iter().next() {
                         Some(p) => {
+                            // Same rule as PostCard: inherit the thread root
+                            // or bsky orphans the reply (th-f603e2).
+                            let (root_uri, root_cid) = p
+                                .record
+                                .reply_root_ref()
+                                .unwrap_or_else(|| (subject.clone(), p.cid.clone()));
                             let r = smooblue_atproto::ReplyRef {
                                 root: smooblue_atproto::StrongRef {
-                                    uri: subject.clone(),
-                                    cid: p.cid.clone(),
+                                    uri: root_uri,
+                                    cid: root_cid,
                                 },
                                 parent: smooblue_atproto::StrongRef {
                                     uri: subject.clone(),
@@ -1587,7 +1736,7 @@ fn InboxRow(item: crate::inbox::InboxItem) -> Element {
                 onclick: on_row_click,
                 div { class: "inbox-row__avatar",
                     if let Some(u) = item.actor_avatar.as_ref() {
-                        img { src: "{u}", alt: "" }
+                        img { src: "{smooblue_atproto::avatar_thumb(&u)}", alt: "" }
                     } else {
                         div { class: "inbox-row__avatar-placeholder" }
                     }
@@ -1663,6 +1812,9 @@ fn InboxRow(item: crate::inbox::InboxItem) -> Element {
                         placeholder: "Write a reply…",
                         value: "{reply_draft.read()}",
                         oninput: move |e| reply_draft.set(e.value()),
+                        // Keep j / k / n / space out of the deck's
+                        // shortcut handler while typing.
+                        onkeydown: move |e| e.stop_propagation(),
                     }
                     if let Some(err) = send_error.read().as_ref() {
                         div { class: "inbox-row__reply-error", "Send failed: {err}" }
@@ -1945,8 +2097,8 @@ async fn fetch_page(
             // the bottom as bucket-DESC sort favors freshness).
             // Cursor-based scroll-load on the column itself is
             // tracked as pearl th-f5d4f4.
-            let _ = client; // silence unused-variable when this arm is the only one to compile
-            tokio::task::spawn_blocking(|| crate::inbox::list_active(500))
+            let me = client.session().did;
+            tokio::task::spawn_blocking(move || crate::inbox::list_active(&me, 500))
                 .await
                 .map_err(|e| format!("inbox list task panicked: {e}"))?
                 .map(|items| Page {
@@ -1974,24 +2126,75 @@ async fn fetch_page(
     }
 }
 
-/// Merge a fresh top-of-feed page into the existing item list.
-/// Fresh page items are newest-first; any whose dedupe key isn't in
-/// `existing` get prepended (preserving fresh's relative order).
-/// Existing items keep their tail. Capped at `cap` from the head if
-/// the merged result is too long — the cap-as-policy is "newer wins
-/// when we have to choose."
-fn merge_top_page(existing: Vec<FeedItem>, fresh: Vec<FeedItem>, cap: usize) -> Vec<FeedItem> {
-    use std::collections::HashSet;
-    let existing_keys: HashSet<String> = existing.iter().map(feed_item_key).collect();
-    let mut new_items: Vec<FeedItem> = fresh
-        .into_iter()
-        .filter(|item| !existing_keys.contains(&feed_item_key(item)))
-        .collect();
-    new_items.extend(existing);
-    if new_items.len() > cap {
-        new_items.truncate(cap);
+/// What a fresh top-of-feed page changes about the list on screen.
+struct TopMerge {
+    /// Rows we haven't seen, newest first.
+    prepend: Vec<FeedItem>,
+    /// Rows we already have whose content moved on (like counts, viewer
+    /// state), with their index in the existing list.
+    refreshed: Vec<(usize, FeedItem)>,
+    /// The page shares no row with the existing list, so there may be
+    /// posts between the two that neither has.
+    disjoint: bool,
+}
+
+impl TopMerge {
+    fn is_noop(&self) -> bool {
+        self.prepend.is_empty() && self.refreshed.is_empty()
     }
-    new_items
+
+    /// Apply in place. Capped from the head: newer wins when we have to
+    /// choose.
+    fn apply(self, existing: &mut Vec<FeedItem>, cap: usize) {
+        for (i, item) in self.refreshed {
+            existing[i] = item;
+        }
+        existing.splice(0..0, self.prepend);
+        existing.truncate(cap);
+    }
+}
+
+/// Diff a fresh top page against the existing list without copying it.
+/// Most polls return a page we already have; those yield a no-op, which
+/// lets the caller skip the write (and so the whole column render).
+fn plan_top_merge(existing: &[FeedItem], fresh: Vec<FeedItem>) -> TopMerge {
+    let index: HashMap<String, usize> = existing
+        .iter()
+        .enumerate()
+        .map(|(i, it)| (feed_item_key(it), i))
+        .collect();
+    let mut prepend = Vec::new();
+    let mut refreshed = Vec::new();
+    let mut overlap = fresh.is_empty();
+    for item in fresh {
+        match index.get(&feed_item_key(&item)) {
+            Some(&i) => {
+                overlap = true;
+                if existing[i] != item {
+                    refreshed.push((i, item));
+                }
+            }
+            None => prepend.push(item),
+        }
+    }
+    TopMerge {
+        prepend,
+        refreshed,
+        disjoint: !overlap,
+    }
+}
+
+/// Feeds ordered by time, where a page that doesn't overlap the last one
+/// means posts were missed. Algorithmic feeds reshuffle, so for them a
+/// disjoint page is normal.
+fn is_chronological(kind: &ColumnKind) -> bool {
+    matches!(
+        kind,
+        ColumnKind::Home
+            | ColumnKind::List { .. }
+            | ColumnKind::AuthorFeed { .. }
+            | ColumnKind::Search { .. }
+    )
 }
 
 /// Merge a fresh top-of-feed Notifications page into the existing
@@ -2059,22 +2262,16 @@ fn merge_top_notif_groups(
 /// that would push us over the limit (refuse-rather-than-evict so a
 /// user scrolled into the deep tail isn't surprised by content
 /// disappearing).
-fn append_bottom_page(
-    mut existing: Vec<FeedItem>,
-    more: Vec<FeedItem>,
-    cap: usize,
-) -> Vec<FeedItem> {
-    use std::collections::HashSet;
-    let existing_keys: HashSet<String> = existing.iter().map(feed_item_key).collect();
-    let room = cap.saturating_sub(existing.len());
-    for item in more
-        .into_iter()
-        .filter(|item| !existing_keys.contains(&feed_item_key(item)))
-        .take(room)
-    {
-        existing.push(item);
+fn append_bottom_page(existing: &mut Vec<FeedItem>, more: Vec<FeedItem>, cap: usize) {
+    let mut seen: std::collections::HashSet<String> = existing.iter().map(feed_item_key).collect();
+    for item in more {
+        if existing.len() >= cap {
+            break;
+        }
+        if seen.insert(feed_item_key(&item)) {
+            existing.push(item);
+        }
     }
-    existing
 }
 
 /// Append an older-notifications page to the existing list of groups.
@@ -2709,11 +2906,61 @@ mod tests {
         mk(uri).post
     }
 
+    fn merged_top(mut existing: Vec<FeedItem>, fresh: Vec<FeedItem>, cap: usize) -> Vec<FeedItem> {
+        plan_top_merge(&existing, fresh).apply(&mut existing, cap);
+        existing
+    }
+
+    fn appended(mut existing: Vec<FeedItem>, more: Vec<FeedItem>, cap: usize) -> Vec<FeedItem> {
+        append_bottom_page(&mut existing, more, cap);
+        existing
+    }
+
+    #[test]
+    fn unchanged_poll_is_a_noop() {
+        let existing = vec![mk("at://x/a"), mk("at://x/b"), mk("at://x/c")];
+        let plan = plan_top_merge(&existing, vec![mk("at://x/a"), mk("at://x/b")]);
+        assert!(plan.is_noop());
+        assert!(!plan.disjoint);
+    }
+
+    #[test]
+    fn poll_refreshes_counts_on_rows_we_already_have() {
+        let existing = vec![mk("at://x/a"), mk("at://x/b")];
+        let mut liked = mk("at://x/b");
+        liked.post.like_count = 7;
+        let merged = merged_top(existing, vec![mk("at://x/new"), mk("at://x/a"), liked], 100);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[2].post.uri, "at://x/b");
+        assert_eq!(merged[2].post.like_count, 7);
+    }
+
+    #[test]
+    fn page_with_no_overlap_is_flagged_as_a_gap() {
+        let existing = vec![mk("at://x/old")];
+        assert!(plan_top_merge(&existing, vec![mk("at://x/n1"), mk("at://x/n2")]).disjoint);
+        assert!(!plan_top_merge(&existing, vec![]).disjoint);
+        assert!(is_chronological(&ColumnKind::Home));
+        assert!(!is_chronological(&ColumnKind::Feed {
+            uri: "at://f".into()
+        }));
+    }
+
+    #[test]
+    fn small_scrolls_do_not_rerender() {
+        let v = (1000.0, 800.0, 9000.0);
+        assert!(!viewport_moved(v, (1100.0, 800.0, 9000.0)));
+        assert!(viewport_moved(v, (1300.0, 800.0, 9000.0)));
+        assert!(viewport_moved(v, (1000.0, 600.0, 9000.0)));
+        // Reaching the top always registers, however short the hop.
+        assert!(viewport_moved((60.0, 800.0, 9000.0), (0.0, 800.0, 9000.0)));
+    }
+
     #[test]
     fn merge_top_prepends_new_and_keeps_existing_tail() {
         let existing = vec![mk("at://x/a"), mk("at://x/b"), mk("at://x/c")];
         let fresh = vec![mk("at://x/new1"), mk("at://x/new2"), mk("at://x/a")];
-        let merged = merge_top_page(existing, fresh, 100);
+        let merged = merged_top(existing, fresh, 100);
         // new1 + new2 prepended; a (dup) skipped; existing tail kept.
         let uris: Vec<&str> = merged.iter().map(|i| i.post.uri.as_str()).collect();
         assert_eq!(
@@ -2733,7 +2980,7 @@ mod tests {
         // Big merge: 5 fresh + 10 existing, cap at 8 → keep the newest 8.
         let existing: Vec<FeedItem> = (0..10).map(|i| mk(&format!("at://x/old{i}"))).collect();
         let fresh: Vec<FeedItem> = (0..5).map(|i| mk(&format!("at://x/new{i}"))).collect();
-        let merged = merge_top_page(existing, fresh, 8);
+        let merged = merged_top(existing, fresh, 8);
         assert_eq!(merged.len(), 8);
         // First 5 = the fresh items (newest); next 3 = the start of existing.
         assert_eq!(merged[0].post.uri, "at://x/new0");
@@ -2745,7 +2992,7 @@ mod tests {
     #[test]
     fn merge_top_empty_fresh_keeps_existing() {
         let existing = vec![mk("at://x/a"), mk("at://x/b")];
-        let merged = merge_top_page(existing.clone(), vec![], 100);
+        let merged = merged_top(existing.clone(), vec![], 100);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].post.uri, "at://x/a");
     }
@@ -2753,7 +3000,7 @@ mod tests {
     #[test]
     fn merge_top_empty_existing_takes_full_fresh() {
         let fresh = vec![mk("at://x/n1"), mk("at://x/n2")];
-        let merged = merge_top_page(vec![], fresh, 100);
+        let merged = merged_top(vec![], fresh, 100);
         assert_eq!(merged.len(), 2);
     }
 
@@ -2813,7 +3060,7 @@ mod tests {
     fn append_bottom_appends_new_items_only() {
         let existing = vec![mk("at://x/a"), mk("at://x/b")];
         let more = vec![mk("at://x/c"), mk("at://x/b"), mk("at://x/d")];
-        let out = append_bottom_page(existing, more, 100);
+        let out = appended(existing, more, 100);
         let uris: Vec<&str> = out.iter().map(|i| i.post.uri.as_str()).collect();
         assert_eq!(uris, vec!["at://x/a", "at://x/b", "at://x/c", "at://x/d"]);
     }
@@ -2825,7 +3072,7 @@ mod tests {
         // memory guard — "refuse rather than evict".
         let existing: Vec<FeedItem> = (0..5).map(|i| mk(&format!("at://x/{i}"))).collect();
         let more = vec![mk("at://x/m1"), mk("at://x/m2"), mk("at://x/m3")];
-        let out = append_bottom_page(existing.clone(), more, 5);
+        let out = appended(existing.clone(), more, 5);
         assert_eq!(out.len(), 5);
         // None of the m* items made it in.
         for item in &out {
@@ -2838,7 +3085,7 @@ mod tests {
         // Existing has 3 slots free, more has 5 candidates → take 3.
         let existing: Vec<FeedItem> = (0..2).map(|i| mk(&format!("at://x/{i}"))).collect();
         let more: Vec<FeedItem> = (0..5).map(|i| mk(&format!("at://x/m{i}"))).collect();
-        let out = append_bottom_page(existing, more, 5);
+        let out = appended(existing, more, 5);
         assert_eq!(out.len(), 5);
         assert_eq!(out[2].post.uri, "at://x/m0");
         assert_eq!(out[4].post.uri, "at://x/m2");
