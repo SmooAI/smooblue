@@ -595,7 +595,7 @@ pub fn Column(spec: ColumnSpec) -> Element {
         let kind = kind_for_scroll.clone();
         scroll_check_pending.set(true);
         spawn(async move {
-            let mut eval = dioxus::document::eval(&probe_js(&sel));
+            let mut eval = dioxus::document::eval(&scroll_probe_js(&sel, viewport.peek().0));
             let v: serde_json::Value = eval.recv().await.unwrap_or(serde_json::Value::Null);
             scroll_check_pending.set(false);
             if let Some((st, ch, sh)) = parse_probe_geometry(&v) {
@@ -1178,6 +1178,33 @@ fn probe_js(sel: &str) -> String {
         }}
         "#,
         sel = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string()),
+    )
+}
+
+/// [`probe_js`] for a scroll in progress: the page holds its answer until
+/// the column has moved a quarter viewport from `from`, or has stopped.
+/// Without the wait every animation frame costs a round trip to Rust, a
+/// layout flush and a measurement of each row, nearly all of it thrown
+/// away by [`viewport_moved`].
+fn scroll_probe_js(sel: &str, from: f64) -> String {
+    format!(
+        r#"
+        const body = document.querySelector({sel});
+        if (body) {{
+            const step = body.clientHeight / 4;
+            let last = body.scrollTop, still = 0;
+            while (body.isConnected && still < 6 && last > 0
+                   && Math.abs(last - {from}) < step) {{
+                await new Promise(function(r) {{ setTimeout(r, 16); }});
+                const now = body.scrollTop;
+                still = now === last ? still + 1 : 0;
+                last = now;
+            }}
+        }}
+        {probe}
+        "#,
+        sel = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string()),
+        probe = probe_js(sel),
     )
 }
 

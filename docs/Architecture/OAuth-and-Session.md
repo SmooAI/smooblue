@@ -11,8 +11,8 @@ ATproto's OAuth flow is PAR + PKCE + DPoP, none of which a "just use the bsky SD
 1. **PDS discovery**. User types `alice.bsky.social`. We do `com.atproto.identity.resolveHandle` against bsky.social, get a DID, then fetch the DID document to learn the user's PDS URL.
 2. **PAR** (Pushed Authorization Request). We POST our authorization request — `client_id` (our hosted client metadata URL), `redirect_uri` (loopback), `code_challenge` (PKCE S256), `dpop_jkt` (the thumbprint of our DPoP key) — to the AS's `pushed_authorization_request_endpoint`. We get back a `request_uri`.
 3. **Browser launch**. We start an ephemeral loopback HTTP server on `127.0.0.1:<random>`, then launch the system browser at `<authorization_endpoint>?client_id=…&request_uri=…`. The user logs in on Bluesky's site.
-4. **Callback**. Bluesky redirects to `http://127.0.0.1:<port>/callback?code=…&state=…`. The loopback listener captures it, validates state, and tears itself down.
-5. **Token exchange**. POST to the token endpoint with the code + DPoP proof (signed JWS over the exchange request). We get back a DPoP-bound access token + refresh token.
+4. **Callback**. Bluesky redirects to `http://127.0.0.1:<port>/callback?code=…&state=…`. The loopback listener captures it, validates `state` and `iss`, and tears itself down.
+5. **Token exchange**. POST to the token endpoint with the code + DPoP proof (signed JWS over the exchange request). We get back a DPoP-bound access token + refresh token. The token's `sub` must equal the DID we resolved in step 1, or sign-in fails.
 6. **Persist**. The `Session` (including the DPoP PKCS8 private key) goes to `~/Library/Application Support/ai.Smoo.smooblue/session.json` (mode 0600).
 
 ---
@@ -29,7 +29,9 @@ We hold one ES256 keypair per Session. The keypair is regenerated on every fresh
 
 Access tokens last ~2 hours. Refresh tokens **rotate** — every refresh returns a new refresh token; the old one is dead. This is the source of the "auth doesn't carry over" bug we fixed: we used to write only the legacy single-slot keyring entry on refresh, leaving the per-DID slot with a dead refresh token that boot would pick up on the next launch.
 
-`auth_refresh.rs::refresh_and_persist` now writes to **both** the legacy `session.json` and the per-DID `session-<did>.json` on every successful refresh, and boot picks the slot with the later `expires_at` when both exist.
+`auth_refresh.rs::refresh_and_persist` writes the per-DID `session-<did>.json` on every successful refresh, and the shared `session.json` when that account is still the active one. `pick_boot_session` picks the slot with the later `expires_at`, but only between two copies of the **same** account: it never swaps one account for another.
+
+Because the old token dies the moment the server answers, a refresh must not be cancelled halfway. It runs in `spawn_forever`, so closing the column that asked for it can't lose the new token. On `invalid_grant` the dead per-DID file is deleted.
 
 ---
 

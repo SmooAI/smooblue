@@ -53,6 +53,37 @@ defers fetch + decode until the element scrolls into view.
 `large` actually *shrank* from 391MB to 83MB mid-window when WebKit's
 GC kicked in after the initial render burst. Healthy.
 
+## Findings — 2026-12-24
+
+### 4. A round trip per scrolled frame ✅ FIXED
+
+Each scroll event sent a probe to the page and measured every rendered
+row, then Rust usually threw the answer away. `scroll_probe_js` now holds
+the answer in the page until the column has moved a quarter viewport or
+stopped, and only then does the column re-render.
+
+**Verified**: release build, `large`, four columns scrolling 20px per
+16ms, two runs each, load average about 9:
+
+| | App CPU | Web CPU | Blank frames |
+| --- | --- | --- | --- |
+| Before | 11.9%, 12.7% | 28.4%, 28.3% | 0 |
+| After | 7.3%, 8.0% | 22.4%, 22.6% | 0 |
+
+Idle CPU and memory did not change in demo mode.
+
+### 5. Network and images (not visible in demo mode)
+
+- Every call built its own HTTP client, so each paid for a new TLS
+  handshake. `client_for` now shares one, with gzip and HTTP/2. A 30-post
+  feed is 34,597 bytes instead of 291,291.
+- Avatars load Bluesky's 128px version: 1,262 bytes instead of 12,660 for
+  the one measured, and about 64KB decoded instead of 4MB.
+- Polls that bring nothing new no longer write to the column's signal.
+
+When measuring scroll, check the frame count: macOS throttles timers in a
+hidden window, and the run then reads as nearly free.
+
 ## Steady-state numbers (post-fix, release build, 60s sample window)
 
 | Tier | Boot RSS | Steady RSS | Steady CPU |

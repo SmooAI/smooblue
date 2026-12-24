@@ -159,7 +159,7 @@ pub fn ProfileSheet() -> Element {
                             for d in [d.clone()] {
                                 ProfileBody {
                                     key: "{d.profile.did}",
-                                    data: d,
+                                    data: d.clone(),
                                     on_add_column: move |spec: ColumnSpec| {
                                         add_column_unique(&mut cols, spec);
                                         focus.set(ProfileFocus(None));

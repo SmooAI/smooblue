@@ -77,11 +77,14 @@ pub fn LoginView() -> Element {
     // Accounts already signed in on this device: the way back after
     // "Add another account", and after signing out of one of several.
     let mut resume_session = session;
-    let saved: Vec<(crate::persistence::AccountRef, Session)> = accounts
+    let saved: Vec<(String, String, crate::persistence::AccountRef, Session)> = accounts
         .read()
         .accounts
         .iter()
-        .filter_map(|a| Some((a.clone(), crate::persistence::load_session_for(&a.did)?)))
+        .filter_map(|a| {
+            let session = crate::persistence::load_session_for(&a.did)?;
+            Some((a.handle.clone(), a.did.clone(), a.clone(), session))
+        })
         .collect();
 
     rsx! {
@@ -118,17 +121,17 @@ pub fn LoginView() -> Element {
                     onclick: start_signin,
                     if matches!(*status.read(), Status::Pending) { "Opening browser…" } else { "Continue with Bluesky" }
                 }
-                for (acc, saved_session) in saved {
+                for (label, key, acc, saved_session) in saved {
                     button {
-                        key: "{acc.did}",
+                        key: "{key}",
                         class: "btn btn--ghost",
                         onclick: move |_| {
                             let _ = crate::persistence::save_session(&saved_session);
-                            accounts.with_mut(|a| a.activate(&acc.did, &acc.handle));
+                            accounts.with_mut(|a| a.activate(&saved_session.did, &acc.handle));
                             let _ = crate::persistence::save_accounts(&accounts.peek());
                             resume_session.set(Some(saved_session.clone()));
                         },
-                        "Continue as @{acc.handle}"
+                        "Continue as @{label}"
                     }
                 }
                 match &*status.read() {
