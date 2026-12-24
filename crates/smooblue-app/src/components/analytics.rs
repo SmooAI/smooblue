@@ -1276,7 +1276,7 @@ fn TopFollowersList(followers: Vec<FollowerStat>, loading: bool, limit: usize) -
                     if let Some(avatar) = &f.follower_avatar {
                         img {
                             class: "analytics__avatar",
-                            src: "{avatar}",
+                            src: "{smooblue_atproto::avatar_thumb(&avatar)}",
                             alt: "{f.follower_handle}",
                             loading: "lazy",
                             decoding: "async",

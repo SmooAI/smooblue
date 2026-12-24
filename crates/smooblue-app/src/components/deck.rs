@@ -82,6 +82,23 @@ pub fn DeckShell() -> Element {
         });
     });
 
+    // Likes, reposts and deletes are remembered per post, but they belong
+    // to the account that made them: forget them when it changes.
+    let account = use_memo(move || {
+        session_for_drafts
+            .read()
+            .as_ref()
+            .map(|s| s.did.clone())
+            .unwrap_or_default()
+    });
+    let mut optimistic = use_context::<Signal<crate::state::OptimisticMap>>();
+    let mut deleted = use_context::<Signal<crate::state::DeletedPosts>>();
+    use_effect(move || {
+        let _ = account.read();
+        optimistic.write().clear();
+        deleted.write().0.clear();
+    });
+
     // Chord-timeout: clear PendingChord after 1.5s so a stray `g`
     // doesn't sit there waiting forever for the second key. Bsky's
     // own web client uses the same idle.
@@ -363,9 +380,12 @@ pub fn DeckShell() -> Element {
             ondragover: on_window_dragover,
             ondrop: on_window_drop,
             Sidebar { search_open, saved_feeds_open, settings_open, history_open }
+            // Keyed by account as well as column, so switching accounts
+            // remounts the deck instead of merging the new account's feed
+            // into the old one's.
             div { class: "deck-columns",
                 for spec in columns {
-                    Column { key: "{spec.id}", spec: spec.clone() }
+                    Column { key: "{account}|{spec.id}", spec: spec.clone() }
                 }
             }
             DraftResumeChip {}

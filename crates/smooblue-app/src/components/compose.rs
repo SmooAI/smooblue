@@ -1864,7 +1864,7 @@ pub fn ComposeSheet() -> Element {
                                             },
                                             div { class: "compose__mention-avatar",
                                                 if let Some(av) = actor.avatar.as_ref() {
-                                                    img { src: "{av}", alt: "{actor.handle}" }
+                                                    img { src: "{smooblue_atproto::avatar_thumb(&av)}", alt: "{actor.handle}" }
                                                 }
                                             }
                                             div { class: "compose__mention-meta",

@@ -260,7 +260,7 @@ fn ActorRow(
                 img { class: "search__actor-avatar",
                     loading: "lazy",
                     decoding: "async",
-                    src: "{avatar}",
+                    src: "{smooblue_atproto::avatar_thumb(&avatar)}",
                     alt: "{actor.handle}"
                 }
             } else {

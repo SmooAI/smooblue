@@ -47,11 +47,20 @@ pub fn PostCard(
     // Combine server state + optimistic intent. Optimistic always wins
     // for `liked`/`reposted` while it has an explicit Some(_) — that's the
     // whole point of the optimistic flip. The next poll cycle reconciles.
-    let opt_state = optimistic
+    // Memoized per URI so liking one post doesn't re-render every card.
+    let uri_dep = post_uri.clone();
+    let opt_state = use_memo(use_reactive!(|(uri_dep,)| optimistic
         .read()
-        .get(&post_uri)
+        .get(&uri_dep)
         .cloned()
-        .unwrap_or_default();
+        .unwrap_or_default()))
+    .read()
+    .clone();
+    let uri_dep = post_uri.clone();
+    let is_deleted = use_memo(use_reactive!(|(uri_dep,)| deleted_posts
+        .read()
+        .0
+        .contains(&uri_dep)));
 
     let is_liked = match opt_state.liked {
         Some(b) => b,
@@ -392,7 +401,7 @@ pub fn PostCard(
 
     // Optimistically removed after a successful delete — render nothing.
     // (All hooks above have already run, so this early return is safe.)
-    if deleted_posts.read().0.contains(&post_uri) {
+    if *is_deleted.read() {
         return rsx! { Fragment {} };
     }
 
@@ -452,7 +461,7 @@ pub fn PostCard(
                     // column scroll. The bytes are already in the
                     // WebKit image cache after first paint, so eager
                     // pays nothing on the re-scroll path.
-                    img { loading: "eager", decoding: "async", src: "{url}", alt: "{handle}" }
+                    img { loading: "eager", decoding: "async", src: "{smooblue_atproto::avatar_thumb(&url)}", alt: "{handle}" }
                 }
             }
             div { class: "post__body",

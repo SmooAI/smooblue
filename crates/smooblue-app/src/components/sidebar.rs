@@ -148,7 +148,7 @@ pub fn Sidebar(
                 if let Some(url) = avatar_snap {
                     img {
                         class: "rail__avatar",
-                        src: "{url}",
+                        src: "{smooblue_atproto::avatar_thumb(&url)}",
                         alt: handle_snap.as_deref().unwrap_or("profile"),
                         loading: "lazy",
                         decoding: "async",

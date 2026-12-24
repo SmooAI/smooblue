@@ -332,7 +332,7 @@ fn ListRow(list: ListView, on_add: EventHandler<ColumnSpec>) -> Element {
         div { class: "saved-feeds__row",
             div { class: "saved-feeds__avatar",
                 if let Some(url) = avatar {
-                    img { loading: "lazy", decoding: "async", src: "{url}", alt: "{display}" }
+                    img { loading: "lazy", decoding: "async", src: "{smooblue_atproto::avatar_thumb(&url)}", alt: "{display}" }
                 } else {
                     div { class: "saved-feeds__avatar-placeholder",
                         icons::Users { size: icons::Size::Md }
@@ -486,7 +486,7 @@ fn PopularFeedRow(view: FeedGeneratorView, on_add: EventHandler<ColumnSpec>) -> 
         div { class: "saved-feeds__row",
             div { class: "saved-feeds__avatar",
                 if let Some(url) = avatar {
-                    img { loading: "lazy", decoding: "async", src: "{url}", alt: "{display_name}" }
+                    img { loading: "lazy", decoding: "async", src: "{smooblue_atproto::avatar_thumb(&url)}", alt: "{display_name}" }
                 } else {
                     div { class: "saved-feeds__avatar-placeholder",
                         icons::Sparkles { size: icons::Size::Md }
@@ -538,7 +538,7 @@ fn SavedFeedRow(
         div { class: "saved-feeds__row",
             div { class: "saved-feeds__avatar",
                 if let Some(url) = avatar {
-                    img { loading: "lazy", decoding: "async", src: "{url}", alt: "{display_name}" }
+                    img { loading: "lazy", decoding: "async", src: "{smooblue_atproto::avatar_thumb(&url)}", alt: "{display_name}" }
                 } else {
                     div { class: "saved-feeds__avatar-placeholder",
                         icons::Compass { size: icons::Size::Md }

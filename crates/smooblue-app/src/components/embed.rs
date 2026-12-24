@@ -314,7 +314,7 @@ fn QuoteCard(record: EmbedRecordView) -> Element {
                                 loading: "eager",
                                 decoding: "async",
                                 class: "embed__quote-avatar embed__quote-avatar--clickable",
-                                src: "{av}",
+                                src: "{smooblue_atproto::avatar_thumb(&av)}",
                                 alt: "{author.handle}",
                                 onclick: open_quoted_profile_avatar,
                             }

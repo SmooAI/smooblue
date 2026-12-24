@@ -477,7 +477,7 @@ fn ModerationRow(
     rsx! {
         div { class: "moderation__row",
             if let Some(url) = &avatar {
-                img { class: "moderation__avatar", src: "{url}",
+                img { class: "moderation__avatar", src: "{smooblue_atproto::avatar_thumb(&url)}",
                     loading: "lazy", decoding: "async" }
             } else {
                 div { class: "moderation__avatar moderation__avatar--blank" }

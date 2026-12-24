@@ -428,7 +428,7 @@ pub fn MessagesSheet() -> Element {
                 div { class: "messages__head",
                     div { class: "messages__head-avatar",
                         if let Some(url) = header_avatar.as_ref() {
-                            img { src: "{url}", alt: "" }
+                            img { src: "{smooblue_atproto::avatar_thumb(&url)}", alt: "" }
                         }
                     }
                     div { class: "messages__head-text",
@@ -624,7 +624,7 @@ fn MessageBubble(
                         if first_in_group {
                             div { class: "messages__row-avatar",
                                 if let Some(url) = partner_avatar.as_ref() {
-                                    img { src: "{url}", alt: "" }
+                                    img { src: "{smooblue_atproto::avatar_thumb(&url)}", alt: "" }
                                 }
                             }
                         } else {
