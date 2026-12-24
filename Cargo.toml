@@ -91,10 +91,11 @@ chrono = { version = "0.4", features = ["serde"] }
 # Errors / logging
 thiserror = "2"
 anyhow = "1"
+bytes = "1"
 tracing = "0.1"
 
 # Image rendering (avatars, embeds) — only needed if not relying on webview
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 # Native file picker — used by the compose sheet for the "+ Image" action.
 # rfd defaults to `xdg-portal` + `async-std` on Linux. We're a tokio app —

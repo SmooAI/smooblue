@@ -89,13 +89,17 @@ pub fn Sidebar(
     // User glyph. Cached in a signal so it sticks across re-renders.
     let mut self_avatar = use_signal::<Option<String>>(|| None);
     let mut self_handle = use_signal::<Option<String>>(|| None);
-    use_future(move || async move {
+    // Re-run per account, not per token refresh.
+    let account = use_memo(move || session.read().as_ref().map(|s| s.did.clone()));
+    let _ = use_resource(move || async move {
+        let _ = account.read();
+        self_avatar.set(None);
         if crate::demo::is_active() {
             self_avatar.set(Some("https://picsum.photos/seed/you/80".into()));
             self_handle.set(Some("you.smoo.ai".into()));
             return;
         }
-        let Some(s) = session.read().clone() else {
+        let Some(s) = session.peek().clone() else {
             return;
         };
         self_handle.set(Some(s.handle.clone()));

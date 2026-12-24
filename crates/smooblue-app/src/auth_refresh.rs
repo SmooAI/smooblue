@@ -93,6 +93,18 @@ pub async fn ensure_fresh_session(session_sig: Signal<Option<Session>>) -> Optio
     if !session.is_expired() {
         return Some(session);
     }
+    // Run detached from the calling component. Refresh tokens rotate:
+    // closing a sheet mid-refresh used to be able to drop this future
+    // after the server had retired the old token but before the new one
+    // was saved, which signs the user out.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    dioxus::prelude::spawn_forever(async move {
+        let _ = tx.send(refresh_locked(session_sig).await);
+    });
+    rx.await.ok().flatten()
+}
+
+async fn refresh_locked(session_sig: Signal<Option<Session>>) -> Option<Session> {
     // Serialize with the global refresh lock. Concurrent callers
     // await here; only the first one actually hits the network.
     let _guard = refresh_lock().lock().await;
@@ -110,7 +122,17 @@ async fn refresh_and_persist(
     session: Session,
     mut session_sig: Signal<Option<Session>>,
 ) -> Option<Session> {
-    let http = reqwest::Client::new();
+    // Every fetch waits on this while the lock is held, so a connection
+    // that died during sleep must not hang it.
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .ok()?;
+    // The user may switch accounts or sign out while we wait. The result
+    // still belongs to `session`'s account, but only the active account
+    // may touch the live session.
+    let still_active =
+        || session_sig.peek().as_ref().map(|s| s.did.as_str()) == Some(session.did.as_str());
     let cfg = OAuthClientConfig::default_public();
     match smooblue_oauth::refresh_session(&http, &session, &cfg.client_id).await {
         Ok(new_session) => {
@@ -123,11 +145,18 @@ async fn refresh_and_persist(
             // keyed-by-DID slot. The boot path prefers the keyed slot
             // (state.rs), so skipping it leaves an old refresh token
             // there that fails with invalid_grant on next launch.
+            let active = still_active();
+            // Don't resurrect the file of an account that was signed out.
+            if active || persistence::load_session_for(&new_session.did).is_some() {
+                if let Err(e) = persistence::save_session_for(&new_session.did, &new_session) {
+                    tracing::warn!(error = %e, "smooblue: failed to persist refreshed session (keyed slot)");
+                }
+            }
+            if !active {
+                return None;
+            }
             if let Err(e) = persistence::save_session(&new_session) {
                 tracing::warn!(error = %e, "smooblue: failed to persist refreshed session (legacy slot)");
-            }
-            if let Err(e) = persistence::save_session_for(&new_session.did, &new_session) {
-                tracing::warn!(error = %e, "smooblue: failed to persist refreshed session (keyed slot)");
             }
             session_sig.set(Some(new_session.clone()));
             Some(new_session)
@@ -145,8 +174,12 @@ async fn refresh_and_persist(
             let msg = e.to_string();
             if msg.contains("invalid_grant") || msg.contains("re-auth") {
                 tracing::warn!(error = %msg, "smooblue: refresh rejected (invalid_grant) — signing out");
-                let _ = persistence::clear_session();
-                session_sig.set(None);
+                let active = still_active();
+                let _ = persistence::delete_session_for(&session.did);
+                if active {
+                    let _ = persistence::clear_session();
+                    session_sig.set(None);
+                }
             } else {
                 tracing::warn!(error = %msg, "smooblue: refresh failed (transient) — will retry");
             }

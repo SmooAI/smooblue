@@ -58,6 +58,9 @@ pub fn DeckShell() -> Element {
         analytics_expanded: use_context::<Signal<crate::state::AnalyticsExpanded>>(),
         nav: use_context::<Signal<crate::history::NavHistory>>(),
         history_open,
+        messages: use_context::<Signal<crate::state::MessagesFocus>>(),
+        report: use_context::<Signal<crate::state::ReportFocus>>(),
+        profile_edit: use_context::<Signal<crate::state::ProfileEditOpen>>(),
     };
 
     // One observer for both sheets' focus → the back / forward

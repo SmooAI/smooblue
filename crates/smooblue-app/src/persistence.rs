@@ -46,22 +46,33 @@ fn demo_readonly() -> bool {
     crate::demo::is_active()
 }
 
-/// Atomically write `data` to `path` with mode 0600. Atomic so a
-/// crash mid-write doesn't leave a half-truncated session file.
-fn write_secret(path: &std::path::Path, data: &str) -> Result<(), String> {
+/// Atomically write `data` to `path`, readable by the owner only.
+/// Atomic so a crash mid-write can't leave a half-truncated file, and
+/// created 0600 so a token is never briefly world-readable.
+fn write_atomic(path: &std::path::Path, data: &str) -> Result<(), String> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
-    // Owner-only readable. Best-effort; if the user has a weird umask
-    // or non-POSIX FS the file is still written, just less locked-down.
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
+    file.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Keep a copy of a file we couldn't fully read before anything
+/// overwrites it.
+fn keep_backup(path: &std::path::Path) {
+    let _ = std::fs::copy(path, path.with_extension("json.bak"));
 }
 
 /// Persist the OAuth session.
@@ -71,7 +82,7 @@ pub fn save_session(session: &Session) -> Result<(), String> {
     }
     let path = config_dir().ok_or("no config dir")?.join(SESSION_FILE);
     let json = serde_json::to_string(session).map_err(|e| e.to_string())?;
-    write_secret(&path, &json)
+    write_atomic(&path, &json)
 }
 
 /// Restore the OAuth session if one is stored.
@@ -112,6 +123,31 @@ pub struct Accounts {
     pub accounts: Vec<AccountRef>,
 }
 
+impl Accounts {
+    /// Make `did` the active account, adding it if it's new.
+    pub fn activate(&mut self, did: &str, handle: &str) {
+        match self.accounts.iter_mut().find(|a| a.did == did) {
+            Some(a) => a.handle = handle.to_string(),
+            None => self.accounts.push(AccountRef {
+                did: did.to_string(),
+                handle: handle.to_string(),
+            }),
+        }
+        self.active_did = Some(did.to_string());
+    }
+}
+
+/// Which stored session to start with. The keyed slot belongs to the
+/// account the user last chose, so it wins; the single slot only wins
+/// when it holds a newer token for that same account.
+pub fn pick_boot_session(keyed: Option<Session>, legacy: Option<Session>) -> Option<Session> {
+    match (keyed, legacy) {
+        (Some(k), Some(l)) if l.did == k.did && l.expires_at > k.expires_at => Some(l),
+        (Some(k), _) => Some(k),
+        (None, l) => l,
+    }
+}
+
 /// Sanitize a DID for use in a filename (slashes / colons aren't
 /// portable). bsky DIDs use `:` (e.g. `did:plc:abc`) so we encode
 /// them by replacing with `_`.
@@ -131,8 +167,9 @@ fn accounts_path() -> Option<std::path::PathBuf> {
 pub fn load_accounts() -> Accounts {
     if let Some(path) = accounts_path() {
         if let Ok(s) = std::fs::read_to_string(&path) {
-            if let Ok(acc) = serde_json::from_str::<Accounts>(&s) {
-                return acc;
+            match serde_json::from_str::<Accounts>(&s) {
+                Ok(acc) => return acc,
+                Err(_) => keep_backup(&path),
             }
         }
     }
@@ -158,11 +195,8 @@ pub fn save_accounts(accounts: &Accounts) -> Result<(), String> {
         return Ok(());
     }
     let path = accounts_path().ok_or_else(|| "no config dir".to_string())?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let json = serde_json::to_string_pretty(accounts).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| e.to_string())
+    write_atomic(&path, &json)
 }
 
 /// Persist a session keyed by DID. Independent of [`save_session`]
@@ -175,7 +209,7 @@ pub fn save_session_for(did: &str, session: &Session) -> Result<(), String> {
         .ok_or("no config dir")?
         .join(session_filename_for(did));
     let json = serde_json::to_string(session).map_err(|e| e.to_string())?;
-    write_secret(&path, &json)
+    write_atomic(&path, &json)
 }
 
 pub fn load_session_for(did: &str) -> Option<Session> {
@@ -207,14 +241,34 @@ pub fn save_columns(cols: &[crate::state::ColumnSpec]) -> Result<(), String> {
     std::fs::create_dir_all(dir.config_dir()).map_err(|e| e.to_string())?;
     let path = dir.config_dir().join(COLUMNS_FILE);
     let json = serde_json::to_string_pretty(cols).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| e.to_string())
+    write_atomic(&path, &json)
 }
 
 pub fn load_columns() -> Option<Vec<crate::state::ColumnSpec>> {
     let dir = directories::ProjectDirs::from("ai", "Smoo", "smooblue")?;
     let path = dir.config_dir().join(COLUMNS_FILE);
-    let json = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&json).ok()
+    let json = std::fs::read_to_string(&path).ok()?;
+    let (cols, complete) = parse_columns(&json);
+    if !complete {
+        keep_backup(&path);
+    }
+    cols
+}
+
+/// Parse the deck one column at a time, so a kind this build doesn't
+/// know (after a downgrade, say) costs that column and not the whole
+/// deck. The flag is false when anything was dropped.
+fn parse_columns(json: &str) -> (Option<Vec<crate::state::ColumnSpec>>, bool) {
+    let Ok(raw) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
+        return (None, false);
+    };
+    let total = raw.len();
+    let cols: Vec<_> = raw
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect();
+    let complete = cols.len() == total;
+    ((complete || !cols.is_empty()).then_some(cols), complete)
 }
 
 /// Remember the handle the user signed in with. Plain text, non-secret.
@@ -363,6 +417,55 @@ mod tests {
         );
         let back: Vec<ColumnSpec> = serde_json::from_str(&json).unwrap();
         assert_eq!(back, cols);
+    }
+
+    #[test]
+    fn unknown_column_kind_costs_only_that_column() {
+        let mut raw = serde_json::to_value([ColumnSpec::home(), ColumnSpec::inbox()]).unwrap();
+        raw[0]["kind"] = serde_json::json!({ "type": "FromTheFuture" });
+        let (cols, complete) = super::parse_columns(&raw.to_string());
+        assert_eq!(cols, Some(vec![ColumnSpec::inbox()]));
+        assert!(!complete);
+        assert_eq!(super::parse_columns("[{"), (None, false));
+        assert_eq!(super::parse_columns("[]"), (Some(vec![]), true));
+    }
+
+    #[test]
+    fn boot_session_never_crosses_accounts() {
+        let s = |did: &str, expires_at| smooblue_oauth::Session {
+            did: did.into(),
+            handle: String::new(),
+            pds: String::new(),
+            issuer: String::new(),
+            access_token: String::new(),
+            refresh_token: String::new(),
+            token_type: String::new(),
+            expires_at,
+            dpop_pem: String::new(),
+            dpop_nonce: None,
+            token_endpoint: None,
+        };
+        let pick = |k, l| super::pick_boot_session(k, l).map(|s| (s.did, s.expires_at));
+        assert_eq!(
+            pick(Some(s("b", 1)), Some(s("a", 9))),
+            Some(("b".into(), 1))
+        );
+        assert_eq!(
+            pick(Some(s("a", 1)), Some(s("a", 9))),
+            Some(("a".into(), 9))
+        );
+        assert_eq!(pick(None, Some(s("a", 9))), Some(("a".into(), 9)));
+    }
+
+    #[test]
+    fn activating_an_account_adds_it_once() {
+        let mut a = super::Accounts::default();
+        a.activate("did:a", "old");
+        a.activate("did:b", "b");
+        a.activate("did:a", "new");
+        assert_eq!(a.accounts.len(), 2);
+        assert_eq!(a.accounts[0].handle, "new");
+        assert_eq!(a.active_did.as_deref(), Some("did:a"));
     }
 
     #[test]

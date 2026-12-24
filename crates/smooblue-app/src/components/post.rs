@@ -179,7 +179,9 @@ pub fn PostCard(
     // Click an avatar → open the profile sheet (modal with banner +
     // bio + follow + recent posts). The sheet itself has an
     // "Add as column" button if the user wants a permanent column.
-    let open_profile = move |_evt: MouseEvent| {
+    let open_profile = move |evt: MouseEvent| {
+        // Some parents (thread replies, search rows) are clickable too.
+        evt.stop_propagation();
         profile_focus.set(ProfileFocus(Some(actor_did.clone())));
     };
 
@@ -215,8 +217,13 @@ pub fn PostCard(
         }
         let post_uri_owned = post_uri_l.clone();
         let post_cid_owned = post_cid_l.clone();
-        spawn(async move {
+        // Outlives the card: closing the sheet right after the click
+        // must not cancel the write.
+        spawn_forever(async move {
             let Some(client) = fresh_client(session).await else {
+                if let Some(entry) = optimistic.write().get_mut(&post_uri_owned) {
+                    entry.liked = None;
+                }
                 return;
             };
             if want_liked {
@@ -273,11 +280,16 @@ pub fn PostCard(
             .bookmarked = Some(want);
         let uri = post_uri_b.clone();
         let cid = post_cid_b.clone();
-        spawn(async move {
+        // Outlives the card: closing the sheet right after the click
+        // must not cancel the write.
+        spawn_forever(async move {
             if crate::demo::is_active() {
                 return;
             }
             let Some(client) = fresh_client(session).await else {
+                if let Some(entry) = optimistic.write().get_mut(&uri) {
+                    entry.bookmarked = None;
+                }
                 return;
             };
             let result = if want {
@@ -316,8 +328,13 @@ pub fn PostCard(
         }
         let post_uri_owned = post_uri_r.clone();
         let post_cid_owned = post_cid_r.clone();
-        spawn(async move {
+        // Outlives the card: closing the sheet right after the click
+        // must not cancel the write.
+        spawn_forever(async move {
             let Some(client) = fresh_client(session).await else {
+                if let Some(entry) = optimistic.write().get_mut(&post_uri_owned) {
+                    entry.reposted = None;
+                }
                 return;
             };
             if want_reposted {

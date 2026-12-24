@@ -153,12 +153,18 @@ pub fn ProfileSheet() -> Element {
                 div { class: "profile__scroll",
                     match &*data.read_unchecked() {
                         Some(Ok(d)) => rsx! {
-                            ProfileBody {
-                                data: d.clone(),
-                                on_add_column: move |spec: ColumnSpec| {
-                                    add_column_unique(&mut cols, spec);
-                                    focus.set(ProfileFocus(None));
-                                },
+                            // A one-item list, because only list items honour
+                            // `key`: opening B from A's profile must remount, or
+                            // B's buttons keep (and act on) A's follow and block.
+                            for d in [d.clone()] {
+                                ProfileBody {
+                                    key: "{d.profile.did}",
+                                    data: d,
+                                    on_add_column: move |spec: ColumnSpec| {
+                                        add_column_unique(&mut cols, spec);
+                                        focus.set(ProfileFocus(None));
+                                    },
+                                }
                             }
                         },
                         Some(Err(e)) => {

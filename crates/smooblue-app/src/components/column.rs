@@ -656,9 +656,10 @@ pub fn Column(spec: ColumnSpec) -> Element {
         let mut data_for_mark = data;
         Some(use_callback(move |_: ()| {
             spawn(async move {
-                let res = tokio::task::spawn_blocking(|| {
-                    crate::inbox::mark_all_read()?;
-                    crate::inbox::list_active(500)
+                let me = my_did(session);
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::inbox::mark_all_read(&me)?;
+                    crate::inbox::list_active(&me, 500)
                 })
                 .await
                 .unwrap_or_else(|e| Err(anyhow::anyhow!("blocking task panicked: {e}")));
@@ -1250,6 +1251,14 @@ fn restore_anchor(col_id: &str, anchor: Option<(String, f64)>, fallback_px: f64)
     ));
 }
 
+fn my_did(session: Signal<Option<Session>>) -> String {
+    session
+        .peek()
+        .as_ref()
+        .map(|s| s.did.clone())
+        .unwrap_or_default()
+}
+
 /// A string as a JS literal.
 fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
@@ -1776,6 +1785,9 @@ fn InboxRow(item: crate::inbox::InboxItem) -> Element {
                         placeholder: "Write a reply…",
                         value: "{reply_draft.read()}",
                         oninput: move |e| reply_draft.set(e.value()),
+                        // Keep j / k / n / space out of the deck's
+                        // shortcut handler while typing.
+                        onkeydown: move |e| e.stop_propagation(),
                     }
                     if let Some(err) = send_error.read().as_ref() {
                         div { class: "inbox-row__reply-error", "Send failed: {err}" }
@@ -2058,8 +2070,8 @@ async fn fetch_page(
             // the bottom as bucket-DESC sort favors freshness).
             // Cursor-based scroll-load on the column itself is
             // tracked as pearl th-f5d4f4.
-            let _ = client; // silence unused-variable when this arm is the only one to compile
-            tokio::task::spawn_blocking(|| crate::inbox::list_active(500))
+            let me = client.session().did;
+            tokio::task::spawn_blocking(move || crate::inbox::list_active(&me, 500))
                 .await
                 .map_err(|e| format!("inbox list task panicked: {e}"))?
                 .map(|items| Page {

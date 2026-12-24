@@ -130,6 +130,15 @@ impl OAuthClient {
         if callback.state.as_deref() != Some(state.as_str()) {
             return Err(OAuthError::StateMismatch);
         }
+        // RFC 9207: a callback naming another server is a mix-up attack.
+        if let Some(iss) = &callback.iss {
+            if iss.trim_end_matches('/') != auth.issuer.trim_end_matches('/') {
+                return Err(OAuthError::CallbackError(format!(
+                    "callback came from {iss}, expected {}",
+                    auth.issuer
+                )));
+            }
+        }
         let code = callback
             .code
             .ok_or_else(|| OAuthError::CallbackError("missing code".into()))?;
@@ -260,6 +269,16 @@ impl OAuthClient {
             if status.is_success() {
                 let parsed: TokenResponse = serde_json::from_str(&body)
                     .map_err(|e| OAuthError::TokenExchange(format!("decode: {e}; body={body}")))?;
+                // The user can approve as a different account than the handle
+                // they typed. atproto requires checking who the token is for;
+                // otherwise B's token gets filed, and used, as A's.
+                if parsed.sub.as_deref() != Some(identity.did.as_str()) {
+                    return Err(OAuthError::TokenExchange(
+                        "you approved a different account than the handle you entered. \
+                         Switch accounts in the browser, or enter that account's handle."
+                            .into(),
+                    ));
+                }
                 let now = chrono::Utc::now().timestamp();
                 let pem = dpop.to_pkcs8_pem()?;
                 return Ok(Session {
@@ -313,6 +332,9 @@ struct TokenResponse {
     refresh_token: String,
     token_type: String,
     expires_in: i64,
+    /// DID of the account that approved.
+    #[serde(default)]
+    sub: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]

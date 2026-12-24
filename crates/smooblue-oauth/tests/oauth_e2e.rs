@@ -158,6 +158,7 @@ async fn full_oauth_flow_with_dpop_nonce_retry_yields_dpop_session() {
                 .insert_header("DPoP-Nonce", "nonce-2")
                 .set_body_json(serde_json::json!({
                     "access_token": "at-real-token",
+                    "sub": did,
                     "refresh_token": "rt-real-token",
                     "token_type": "DPoP",
                     "expires_in": 3600,
@@ -216,8 +217,10 @@ async fn full_oauth_flow_with_dpop_nonce_retry_yields_dpop_session() {
                         continue;
                     }
                     let callback = format!(
-                        "{}?code=auth-code-xyz&state={}&iss=oauth",
-                        redirect_uri, state
+                        "{}?code=auth-code-xyz&state={}&iss={}",
+                        redirect_uri,
+                        state,
+                        mock.uri()
                     );
                     let _ = reqwest::Client::new().get(&callback).send().await;
                     return;

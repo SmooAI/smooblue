@@ -306,7 +306,8 @@ pub fn over_limit_posts<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<usi
 #[derive(Clone, PartialEq)]
 pub struct VideoAttachment {
     pub source_path: PathBuf,
-    pub bytes: Vec<u8>,
+    /// Shared buffer: the sheet clones this struct on every keystroke.
+    pub bytes: bytes::Bytes,
     pub mime: String,
     pub alt: String,
 }
@@ -409,6 +410,8 @@ struct Composer {
     gif: Signal<Option<SelectedGif>>,
     link_card: Signal<Option<LinkCard>>,
     link_card_dismissed: Signal<HashSet<String>>,
+    link_card_seq: Signal<u64>,
+    link_card_loading: Signal<bool>,
     draft_id: Signal<Option<String>>,
     index: Signal<DraftsIndex>,
     error: Signal<Option<String>>,
@@ -523,6 +526,9 @@ impl Composer {
         self.gif.set(None);
         self.link_card.set(None);
         self.link_card_dismissed.write().clear();
+        // A preview still loading belongs to the post being cleared.
+        self.link_card_seq.with_mut(|s| *s = s.wrapping_add(1));
+        self.link_card_loading.set(false);
         self.draft_id.set(None);
         self.error.set(None);
     }
@@ -677,6 +683,56 @@ impl Composer {
         refresh_drafts_index(self.index, self.account_did());
     }
 
+    /// The draft that was posting is no longer the one on screen: tidy it
+    /// up in the drafts table and leave the current one alone.
+    fn settle_background(
+        mut self,
+        submitted: Option<String>,
+        slots: &[u64],
+        posted: &[(u64, CreatedRecord, String)],
+        root: Option<StrongRef>,
+        failure: Option<String>,
+        total: usize,
+    ) {
+        // Autosave pauses while posting.
+        self.flush();
+        if let Some(id) = submitted {
+            let saved = match &failure {
+                None => crate::drafts::delete(&id),
+                Some(_) => match (crate::drafts::get(&id), posted.last(), root) {
+                    (Ok(Some(d)), Some((_, last, last_text)), Some(root)) => {
+                        let done: HashSet<u64> = posted.iter().map(|(s, _, _)| *s).collect();
+                        let parent = ReplyTarget {
+                            uri: last.uri.clone(),
+                            cid: last.cid.clone(),
+                            root_uri: root.uri,
+                            root_cid: root.cid,
+                            handle: self
+                                .session
+                                .peek()
+                                .as_ref()
+                                .map(|s| s.handle.clone())
+                                .unwrap_or_default(),
+                            text: last_text.clone(),
+                        };
+                        crate::drafts::save(&without_posted(d, slots, &done, parent))
+                    }
+                    _ => Ok(()),
+                },
+            };
+            if let Err(e) = saved {
+                tracing::warn!(error = %e, "compose: couldn't update the posted draft");
+            }
+        }
+        if let Some(e) = failure {
+            self.error.set(Some(format!(
+                "Your previous post didn't finish ({} of {total} posted). The rest is in Drafts. ({e})",
+                posted.len(),
+            )));
+        }
+        refresh_drafts_index(self.index, self.account_did());
+    }
+
     /// Part of a thread went live and a later post failed. Drop what
     /// was published and turn the rest into a reply to the last live
     /// post, so pressing Reply again finishes the thread instead of
@@ -741,6 +797,24 @@ impl Composer {
             posted.len(),
         )));
     }
+}
+
+/// `draft` minus the posts that are already live, as a reply to the last
+/// of them. `slots` names the draft's posts in order.
+fn without_posted(
+    mut draft: Draft,
+    slots: &[u64],
+    done: &HashSet<u64>,
+    parent: ReplyTarget,
+) -> Draft {
+    let mut slot = slots.iter();
+    draft
+        .posts
+        .retain(|_| slot.next().is_none_or(|s| !done.contains(s)));
+    draft.reply_to = Some(parent);
+    draft.quote_to = None;
+    draft.updated_at = chrono::Utc::now();
+    draft
 }
 
 /// One post of a thread, resolved and ready to publish.
@@ -860,7 +934,7 @@ fn read_video(path: &std::path::Path, alt: String) -> Result<Option<VideoAttachm
     let bytes = std::fs::read(path).map_err(|_| "Couldn't read the video file.".to_string())?;
     Ok(Some(VideoAttachment {
         source_path: path.to_path_buf(),
-        bytes,
+        bytes: bytes.into(),
         mime: mime.to_string(),
         alt,
     }))
@@ -978,6 +1052,8 @@ pub fn ComposeSheet() -> Element {
         gif,
         link_card,
         link_card_dismissed,
+        link_card_seq,
+        link_card_loading,
         draft_id,
         index,
         error,
@@ -1018,7 +1094,27 @@ pub fn ComposeSheet() -> Element {
             composer.open_for(c.reply_to.clone(), c.quote_to.clone());
         }
         if let Some(p) = prefill {
+            // `open_for` may have resumed a saved draft for this same post.
+            // Keep it, and start another with the handed-over text.
+            if !text.peek().trim().is_empty() && *text.peek() != p {
+                composer.flush();
+                composer.clear_content();
+            }
             text.set(p);
+        }
+    });
+
+    // Switching accounts must not carry a half-written post across: it
+    // would be saved, and could be sent, as the wrong person. Closing the
+    // sheet already saved it under its own account.
+    let mut composer_account = use_signal(|| composer.account_did());
+    use_effect(move || {
+        let now = session.read().as_ref().map(|s| s.did.clone());
+        if *composer_account.peek() != now {
+            composer_account.set(now);
+            composer.clear_content();
+            reply_to.set(None);
+            quote_to.set(None);
         }
     });
 
@@ -1338,6 +1434,13 @@ pub fn ComposeSheet() -> Element {
         }
         let reply = reply_to.peek().clone();
         let quote = quote_to.peek().clone();
+        // The sheet stays usable while this uploads, so remember which
+        // draft is going out; by the end another may be loaded.
+        composer.flush();
+        let submitted = draft_id.peek().clone();
+        let slots: Vec<u64> = std::iter::once(ROOT_SLOT)
+            .chain(thread_extras.peek().iter().map(|e| e.id))
+            .collect();
         posting.set(true);
         error.set(None);
         spawn(async move {
@@ -1410,6 +1513,10 @@ pub fn ComposeSheet() -> Element {
             progress.set(None);
             if !posted.is_empty() {
                 posted_tick.with_mut(|t| t.0 = t.0.wrapping_add(1));
+            }
+            if *draft_id.peek() != submitted {
+                composer.settle_background(submitted, &slots, &posted, root_ref, failure, total);
+                return;
             }
             match (failure, root_ref) {
                 (None, _) => {
@@ -1734,6 +1841,7 @@ pub fn ComposeSheet() -> Element {
                         span { class: "compose__thread-label compose__thread-label--root", "1/{post_count}" }
                     }
                     textarea {
+                        readonly: *posting.read(),
                         class: "{textarea_class}",
                         placeholder: "{placeholder}",
                         autofocus: true,
